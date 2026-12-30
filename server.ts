@@ -989,6 +989,7 @@ function escapeXml(value: string): string {
 function cleanTextForTts(raw: string): string {
   return raw
     .replace(/[\x00-\x1F\x7F]/g, ' ')
+    .replace(/^(say|speak|read)\s+(this\s+)?(in\s+a\s+|like\s+|with\s+)[^:]{1,120}:\s*/i, '')
     .replace(/\*[^*]{0,90}\*/g, ' ')
     .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
     .replace(/[_`~#]+/g, '')
@@ -1043,7 +1044,7 @@ async function callGeminiTtsDirect(
       body: JSON.stringify({
         contents: [
           {
-            parts: [{text: `Say in a ${voiceStyle}: ${text}`}],
+            parts: [{text}],
           },
         ],
         generationConfig: {
