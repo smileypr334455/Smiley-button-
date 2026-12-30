@@ -255,8 +255,8 @@ export function ScreenPanel({
             </div>
             <p className="text-xs text-[#2E5E70] leading-relaxed">
               {movieMode
-                ? 'Watching for big moments! Smiley stays quiet during slow parts and jumps in out loud (like “WOAH!!”) when something cool, funny, or scary happens.'
-                : 'Turn on Movie Auto-React so Smiley jumps in automatically on big scenes without you saying a word.'}
+                ? 'Watching your screen & audio! Smiley reacts naturally to cool wallpapers, apps, games, and big movie moments—no need to ask him first.'
+                : 'Turn on Movie Auto-React so Smiley comments naturally on cool wallpapers, apps, and movie scenes automatically.'}
             </p>
           </div>
 

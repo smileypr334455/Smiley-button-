@@ -158,6 +158,8 @@ export default function App() {
   const prevTinyFrameRef = useRef<Uint8Array | null>(null);
   const tinyCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastAutoReactAtRef = useRef<number>(0);
+  const screenAudioCtxRef = useRef<AudioContext | null>(null);
+  const screenAnalyserRef = useRef<AnalyserNode | null>(null);
   const startListeningRef = useRef<() => void>(() => {});
   const autoTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
@@ -234,6 +236,11 @@ export default function App() {
       clearInterval(autoTimerRef.current);
       autoTimerRef.current = null;
     }
+    if (screenAudioCtxRef.current) {
+      screenAudioCtxRef.current.close().catch(() => {});
+      screenAudioCtxRef.current = null;
+    }
+    screenAnalyserRef.current = null;
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => {
         t.onended = null;
@@ -677,12 +684,44 @@ export default function App() {
 
     try {
       stopMedia();
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: {frameRate: {ideal: 10, max: 15}},
-        audio: false,
-      });
+      let stream: MediaStream;
+      try {
+        // Request screen/tab audio too so Smiley can hear big movie moments alongside you!
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: {frameRate: {ideal: 10, max: 15}},
+          audio: true,
+        });
+      } catch {
+        // Graceful fallback if the browser/device refuses display audio
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: {frameRate: {ideal: 10, max: 15}},
+          audio: false,
+        });
+      }
       streamRef.current = stream;
       setMediaMode('screen');
+
+      // Monitor shared movie/tab audio loudness without echoing it back to speakers
+      const audioTrack = stream.getAudioTracks()[0];
+      if (audioTrack) {
+        try {
+          const Ctx =
+            window.AudioContext ||
+            (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+          if (Ctx) {
+            const actx = new Ctx();
+            const src = actx.createMediaStreamSource(new MediaStream([audioTrack]));
+            const analyser = actx.createAnalyser();
+            analyser.fftSize = 256;
+            src.connect(analyser);
+            screenAudioCtxRef.current = actx;
+            screenAnalyserRef.current = analyser;
+            showTransientNotice('Screen + movie audio connected! Smiley will react automatically.');
+          }
+        } catch {
+          // Audio analyser unavailable; visual watcher still runs
+        }
+      }
 
       const track = stream.getVideoTracks()[0];
       if (track) {
@@ -773,20 +812,34 @@ export default function App() {
     };
   }, [autoIntervalSec, analyzeImageBase64, mediaMode]);
 
-  // Smart Movie Auto-React: watches tiny frame diffs every 2.5s and yells "WOAH!" on big moments automatically
+  // Smart Movie & Screen Auto-React: watches visual changes (even on Home Screen!) AND movie audio peaks
   useEffect(() => {
     if (mediaMode === 'none' || !movieMode) {
       prevTinyFrameRef.current = null;
       return;
     }
 
-    const threshold = movieSensitivity === 'hype' ? 14 : movieSensitivity === 'chill' ? 32 : 22;
-    const cooldownMs = movieSensitivity === 'hype' ? 7500 : movieSensitivity === 'chill' ? 22000 : 12000;
+    const threshold = movieSensitivity === 'hype' ? 8 : movieSensitivity === 'chill' ? 22 : 12;
+    const cooldownMs = movieSensitivity === 'hype' ? 6000 : movieSensitivity === 'chill' ? 16000 : 9000;
+    const audioPeakThreshold = movieSensitivity === 'hype' ? 42 : movieSensitivity === 'chill' ? 82 : 60;
+    const freqBuf = new Uint8Array(128);
 
     const timer = window.setInterval(() => {
       const video = previewVideoRef.current;
-      if (!video || !video.videoWidth || !video.videoHeight || document.hidden) return;
+      if (!video || !video.videoWidth || !video.videoHeight) return;
+      // Only skip while hidden for camera; KEEP watching shared screen on Home Screen / other apps!
+      if (mediaMode === 'camera' && document.hidden) return;
       if (isAnalyzingScreenRef.current || isSpeakingRef.current || isThinkingRef.current) return;
+
+      let audioSpike = false;
+      const analyser = screenAnalyserRef.current;
+      if (analyser) {
+        analyser.getByteFrequencyData(freqBuf);
+        let sum = 0;
+        for (let i = 0; i < freqBuf.length; i++) sum += freqBuf[i];
+        const avg = sum / freqBuf.length;
+        if (avg >= audioPeakThreshold) audioSpike = true;
+      }
 
       if (!tinyCanvasRef.current) {
         const c = document.createElement('canvas');
@@ -819,13 +872,13 @@ export default function App() {
       }
       const meanDiff = diffSum / luma.length;
 
-      if (meanDiff >= threshold && Date.now() - lastAutoReactAtRef.current >= cooldownMs) {
+      if ((meanDiff >= threshold || audioSpike) && Date.now() - lastAutoReactAtRef.current >= cooldownMs) {
         const snap = captureVideoFrame(video, 720);
         if (snap) {
           analyzeImageBase64(snap.full, snap.thumb, mediaMode, undefined, {autoReact: true});
         }
       }
-    }, 2500);
+    }, 2000);
 
     return () => clearInterval(timer);
   }, [analyzeImageBase64, mediaMode, movieMode, movieSensitivity]);
@@ -841,10 +894,14 @@ export default function App() {
             // Ignore
           }
         }
-        if (mediaMode !== 'none' && capabilities.isIOS) {
+        // Keep screen sharing alive in movie/auto-react mode so Smiley can see your Home Screen wallpaper & apps!
+        if (mediaMode === 'camera' && capabilities.isIOS) {
           stopMedia();
           setWasPausedByBackground(true);
-        } else if (autoTimerRef.current !== null) {
+        } else if (mediaMode === 'screen' && !movieMode && capabilities.isIOS) {
+          stopMedia();
+          setWasPausedByBackground(true);
+        } else if (autoTimerRef.current !== null && !movieMode) {
           clearInterval(autoTimerRef.current);
           autoTimerRef.current = null;
         }
@@ -863,7 +920,7 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, [acquireWakeLock, capabilities.isIOS, clearRestartMicTimer, mediaMode, stopMedia]);
+  }, [acquireWakeLock, capabilities.isIOS, clearRestartMicTimer, mediaMode, movieMode, stopMedia]);
 
   const handleUploadImage = useCallback(
     async (file: File, note?: string) => {
@@ -882,7 +939,13 @@ export default function App() {
 
   const startRecorderFallback = useCallback(async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
       const mimeType = MediaRecorder.isTypeSupported('audio/webm')
         ? 'audio/webm'
         : MediaRecorder.isTypeSupported('audio/mp4')
@@ -1228,14 +1291,20 @@ export default function App() {
   return (
     <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
       <SmileyBackdrop />
-      {/* Offscreen Picture-in-Picture canvas & video kept mounted across tab switches for iOS/desktop mini window */}
-      <canvas ref={pipCanvasRef} width={480} height={480} className="fixed -left-[9999px] top-0 w-px h-px pointer-events-none" aria-hidden="true" />
+      {/* Keep PiP canvas & video rendered inside viewport (1px translucent) so iOS Safari never throttles captureStream */}
+      <canvas
+        ref={pipCanvasRef}
+        width={480}
+        height={480}
+        className="fixed bottom-0 right-0 w-1 h-1 opacity-[0.01] pointer-events-none"
+        aria-hidden="true"
+      />
       <video
         ref={pipVideoRef}
         muted
         playsInline
         autoPlay
-        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+        className="fixed bottom-0 right-0 w-1 h-1 opacity-[0.01] pointer-events-none"
         aria-hidden="true"
       />
       {/* Clean 3-zone Top Bar */}

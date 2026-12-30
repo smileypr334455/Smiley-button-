@@ -311,6 +311,31 @@ export function useSmileyPip(state: PipStateInput) {
     [startDrawLoop, stopDrawLoop],
   );
 
+  const prewarmStream = useCallback(() => {
+    const canvas = canvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video) return false;
+    ensureVideoListeners(video);
+
+    drawFrame();
+    if (!streamRef.current) {
+      const capture =
+        canvas.captureStream?.bind(canvas) ||
+        (canvas as unknown as {mozCaptureStream?: (fps?: number) => MediaStream})
+          .mozCaptureStream?.bind(canvas);
+      if (!capture) return false;
+      streamRef.current = capture(15);
+    }
+    if (video.srcObject !== streamRef.current) {
+      video.srcObject = streamRef.current;
+    }
+    video.muted = true;
+    video.playsInline = true;
+    video.autoPictureInPicture = true;
+    video.setAttribute('webkit-playsinline', 'true');
+    return true;
+  }, [drawFrame, ensureVideoListeners]);
+
   // Clean up on unmount
   useEffect(() => {
     return () => {
@@ -324,10 +349,11 @@ export function useSmileyPip(state: PipStateInput) {
 
   const togglePip = useCallback(async () => {
     setPipError(null);
-    const canvas = canvasRef.current;
     const video = videoRef.current;
-    if (!canvas || !video) return;
-    ensureVideoListeners(video);
+    if (!canvasRef.current || !video) {
+      setPipError('Float window is still loading—tap again in a second!');
+      return;
+    }
 
     // Exit PiP if already floating
     if (isPipActive) {
@@ -345,52 +371,52 @@ export function useSmileyPip(state: PipStateInput) {
       return;
     }
 
-    if (!isSupported) {
+    const ready = prewarmStream();
+    if (!ready) {
       setPipError(
-        'Floating window is not supported on this browser yet. Try Safari on iOS/iPadOS 16+ or Chrome/Edge!',
+        'Floating window is not supported on this browser. Try Safari on iPhone/iPad (16+) or Chrome/Edge!',
       );
       return;
     }
 
-    try {
-      drawFrame();
-      startDrawLoop();
+    startDrawLoop();
 
-      if (!streamRef.current) {
-        const capture =
-          canvas.captureStream?.bind(canvas) ||
-          (canvas as unknown as {mozCaptureStream?: (fps?: number) => MediaStream})
-            .mozCaptureStream?.bind(canvas);
-        if (!capture) {
-          throw new Error('Canvas stream unsupported');
+    // CRITICAL for iOS/iPadOS Safari: trigger play() and webkitSetPresentationMode()
+    // SYNCHRONOUSLY inside the tap without an await in between, or Safari drops the user gesture!
+    if (typeof video.webkitSetPresentationMode === 'function') {
+      try {
+        const playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {});
         }
-        streamRef.current = capture(12);
-      }
-
-      if (video.srcObject !== streamRef.current) {
-        video.srcObject = streamRef.current;
-      }
-      video.muted = true;
-      video.playsInline = true;
-      video.autoPictureInPicture = true;
-      await video.play();
-
-      if (typeof video.webkitSetPresentationMode === 'function' && video.webkitSupportsPresentationMode?.('picture-in-picture')) {
         video.webkitSetPresentationMode('picture-in-picture');
         setIsPipActive(true);
-      } else if (typeof video.requestPictureInPicture === 'function') {
+        return;
+      } catch {
+        // Fall through to standard PiP attempt below
+      }
+    }
+
+    if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled) {
+      try {
+        await video.play();
         await video.requestPictureInPicture();
         setIsPipActive(true);
-      } else {
-        throw new Error('PiP unavailable');
+        return;
+      } catch {
+        stopDrawLoop();
+        setPipError(
+          'Could not pop out the floating window. On iPhone/iPad, open in Safari (not inside another app) and tap Float again.',
+        );
+        return;
       }
-    } catch {
-      stopDrawLoop();
-      setPipError(
-        'Could not pop out the floating window here. On iPhone/iPad, make sure Safari is updated and tap Float Window directly.',
-      );
     }
-  }, [drawFrame, ensureVideoListeners, isPipActive, isSupported, startDrawLoop, stopDrawLoop]);
+
+    stopDrawLoop();
+    setPipError(
+      'Floating window is not supported on this browser. Try Safari on iPhone/iPad (16+) or Chrome/Edge!',
+    );
+  }, [isPipActive, prewarmStream, startDrawLoop, stopDrawLoop]);
 
   return {
     canvasRef,
@@ -398,6 +424,7 @@ export function useSmileyPip(state: PipStateInput) {
     isPipActive,
     isPipSupported: isSupported,
     pipError,
+    prewarmStream,
     togglePip,
   };
 }

@@ -89,11 +89,12 @@ const FAST_CHAT_MODEL = 'gemini-3.5-flash-lite';
 
 // In-memory TTS cache so repeated greetings / test voice / replays cost zero quota
 const ttsCache = new Map<string, {audioBase64: string; mimeType: string; provider: string}>();
-// Original Puck voice models across separate free-tier quota buckets
+// Original Puck voice models across 4 separate free-tier quota buckets (both emotional 3.8 models FIRST!)
 const GEMINI_TTS_MODELS = [
   'gemini-3.8-flash-tts',
-  'gemini-3.1-flash-tts-preview',
   'gemini-3.8-flash-lite-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-2.5-flash-preview-tts',
 ] as const;
 const ttsModelCooldowns = new Map<string, number>();
 
@@ -858,10 +859,10 @@ app.post('/api/screen/analyze', requireAuth, aiRateLimit, async (req: AuthedRequ
     const prompt = autoReact
       ? [
           buildCompactContext(context),
-          `You are silently watching a movie, video, or game right beside ${user.username} on this ${source === 'camera' ? 'camera view' : 'shared screen'}. They did NOT say anything.`,
-          'DECIDE FIRST: If the frame looks calm, boring, paused, a menu, a loading screen, plain text, or ordinary quiet chatting, reply with EXACTLY: SKIP (nothing else, no tag) so you stay quiet and polite.',
-          'ONLY if something genuinely cool, dramatic, surprising, funny, scary, action-packed, or awesome is happening right now, react spontaneously like a real friend on the couch—short and punchy (4 to 14 words, like "WOAH!! Did you just see that?!" or "NO WAY, look out behind him!!").',
-          'Do NOT read or store private info (passwords, emails, addresses, phone numbers). If reacting, use your normal header tag with a brief 1-sentence factual observation in slot 6.',
+          `You are casually hanging out right beside ${user.username}, watching their ${source === 'camera' ? 'camera view' : 'shared screen'}. They did NOT ask you a question.`,
+          'DECIDE FIRST: React naturally like a real friend glancing at their screen! Speak up if you see something interesting, cool, pretty, funny, surprising, dramatic, or new—like a cool wallpaper on the Home Screen, a fun game, an interesting app, a cute pet, or a cool/funny/scary movie scene.',
+          'ONLY reply with EXACTLY: SKIP (nothing else, no tag) if the screen is blank, loading, plain boring text/settings, basically identical to what you just reacted to, OR shows private info (passwords, emails, texts, banking, addresses, phone numbers).',
+          'When reacting, keep it SUPER short, natural, and spontaneous (3 to 12 words, like "Whoa, nice wallpaper!", "Ooh, what game are we playing?", "WAIT A SECOND, look at that!!", or "NO WAY that just happened!"). Use your normal header tag with a brief factual observation in slot 6.',
         ].join('\n')
       : [
           buildCompactContext(context),
@@ -1033,6 +1034,11 @@ async function callGeminiTtsDirect(
   const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
 
+  const supportsSpeechMetadata = model.startsWith('gemini-3.8-');
+  const part = supportsSpeechMetadata
+    ? {text, speechMetadata: {style: voiceStyle}}
+    : {text};
+
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
     {
@@ -1044,7 +1050,8 @@ async function callGeminiTtsDirect(
       body: JSON.stringify({
         contents: [
           {
-            parts: [{text}],
+            role: 'user',
+            parts: [part],
           },
         ],
         generationConfig: {
