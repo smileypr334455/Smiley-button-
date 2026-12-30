@@ -1,3 +1,5 @@
+import {getThemeById} from '../lib/catalog';
+
 type FaceMood = 'happy' | 'wink' | 'excited' | 'surprised' | 'sleepy' | 'shy';
 
 interface DriftingFace {
@@ -29,7 +31,19 @@ const DRIFTING_FACES: DriftingFace[] = [
   {top: '38%', left: '44%', size: 44, mood: 'wink', anim: 'drift-c', duration: 21, delay: -10, opacity: 0.34, rotate: 14},
 ];
 
-function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
+function MiniSmiley({
+  mood,
+  size,
+  fill,
+  stroke,
+  ink,
+}: {
+  mood: FaceMood;
+  size: number;
+  fill: string;
+  stroke: string;
+  ink: string;
+}) {
   return (
     <svg
       width={size}
@@ -42,8 +56,8 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
         cx="32"
         cy="32"
         r="28"
-        fill="#EAF6FE"
-        stroke="#92CBE9"
+        fill={fill}
+        stroke={stroke}
         strokeWidth="2.8"
       />
       {/* Soft top-left highlight arc */}
@@ -57,11 +71,11 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
 
       {mood === 'happy' && (
         <>
-          <circle cx="23" cy="27" r="3.4" fill="#6AAFD6" />
-          <circle cx="41" cy="27" r="3.4" fill="#6AAFD6" />
+          <circle cx="23" cy="27" r="3.4" fill={ink} />
+          <circle cx="41" cy="27" r="3.4" fill={ink} />
           <path
             d="M21 37C24 43 40 43 43 37"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3.2"
             strokeLinecap="round"
           />
@@ -70,16 +84,16 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
 
       {mood === 'wink' && (
         <>
-          <circle cx="23" cy="27" r="3.4" fill="#6AAFD6" />
+          <circle cx="23" cy="27" r="3.4" fill={ink} />
           <path
             d="M36 27.5C38 24.5 42 24.5 44 27.5"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3.2"
             strokeLinecap="round"
           />
           <path
             d="M22 38C25.5 43.2 38.5 43.2 42 37.5"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3.2"
             strokeLinecap="round"
           />
@@ -90,20 +104,20 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
         <>
           <path
             d="M19.5 28C21 24 24.5 24 26 28"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3.2"
             strokeLinecap="round"
           />
           <path
             d="M38 28C39.5 24 43 24 44.5 28"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3.2"
             strokeLinecap="round"
           />
           <path
             d="M22 36.5H42C41 44.5 23 44.5 22 36.5Z"
-            fill="#8DC4E3"
-            stroke="#6AAFD6"
+            fill={stroke}
+            stroke={ink}
             strokeWidth="2.4"
             strokeLinejoin="round"
           />
@@ -112,14 +126,14 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
 
       {mood === 'surprised' && (
         <>
-          <circle cx="23" cy="26" r="3.6" fill="#6AAFD6" />
-          <circle cx="41" cy="26" r="3.6" fill="#6AAFD6" />
+          <circle cx="23" cy="26" r="3.6" fill={ink} />
+          <circle cx="41" cy="26" r="3.6" fill={ink} />
           <circle
             cx="32"
             cy="40"
             r="5.2"
-            fill="#B7DDF2"
-            stroke="#6AAFD6"
+            fill={fill}
+            stroke={ink}
             strokeWidth="2.8"
           />
         </>
@@ -129,19 +143,19 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
         <>
           <path
             d="M19 28C21 30.8 25 30.8 27 28"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3"
             strokeLinecap="round"
           />
           <path
             d="M37 28C39 30.8 43 30.8 45 28"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="3"
             strokeLinecap="round"
           />
           <path
             d="M25 39C28 41.5 36 41.5 39 39"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="2.8"
             strokeLinecap="round"
           />
@@ -150,13 +164,13 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
 
       {mood === 'shy' && (
         <>
-          <circle cx="23" cy="27" r="3.1" fill="#6AAFD6" />
-          <circle cx="41" cy="27" r="3.1" fill="#6AAFD6" />
-          <ellipse cx="17.5" cy="34.5" rx="3.8" ry="2.2" fill="#B6E0F5" />
-          <ellipse cx="46.5" cy="34.5" rx="3.8" ry="2.2" fill="#B6E0F5" />
+          <circle cx="23" cy="27" r="3.1" fill={ink} />
+          <circle cx="41" cy="27" r="3.1" fill={ink} />
+          <ellipse cx="17.5" cy="34.5" rx="3.8" ry="2.2" fill={stroke} opacity="0.7" />
+          <ellipse cx="46.5" cy="34.5" rx="3.8" ry="2.2" fill={stroke} opacity="0.7" />
           <path
             d="M26 38.5C28.5 41.5 35.5 41.5 38 38.5"
-            stroke="#6AAFD6"
+            stroke={ink}
             strokeWidth="2.8"
             strokeLinecap="round"
           />
@@ -166,12 +180,14 @@ function MiniSmiley({mood, size}: {mood: FaceMood; size: number}) {
   );
 }
 
-/** Clean warm-blue backdrop with softly drifting light-blue smiley faces. */
-export function SmileyBackdrop() {
+/** Clean warm-blue backdrop with softly drifting smiley faces matching the active theme. */
+export function SmileyBackdrop({themeId = 'sky'}: {themeId?: string}) {
+  const theme = getThemeById(themeId);
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-0 overflow-hidden bg-warm-smiley"
+      className="pointer-events-none fixed inset-0 z-0 overflow-hidden transition-colors duration-500"
+      style={{background: theme.bgGradient}}
     >
       {DRIFTING_FACES.map((face, idx) => (
         <div
@@ -186,7 +202,13 @@ export function SmileyBackdrop() {
           }}
         >
           <div style={{transform: `rotate(${face.rotate}deg)`}}>
-            <MiniSmiley mood={face.mood} size={face.size} />
+            <MiniSmiley
+              mood={face.mood}
+              size={face.size}
+              fill={theme.faceFill}
+              stroke={theme.faceStroke}
+              ink={theme.faceInk}
+            />
           </div>
         </div>
       ))}

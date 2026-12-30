@@ -1,5 +1,6 @@
 import type {Expression} from '../types';
 import {MonitorUp, Camera, PictureInPicture2, Square, X} from 'lucide-react';
+import {getBuddyColorOption, getHatById} from '../lib/catalog';
 
 interface SmileyStageProps {
   expression: Expression;
@@ -18,6 +19,9 @@ interface SmileyStageProps {
   isPipActive?: boolean;
   onTogglePip?: () => void;
   compact?: boolean;
+  buddyName?: string;
+  buddyColor?: string;
+  equippedHat?: string;
 }
 
 // Map each emotion to the cleaned user-uploaded animated GIF / PNG
@@ -56,9 +60,14 @@ export function SmileyStage({
   isPipActive = false,
   onTogglePip,
   compact = false,
+  buddyName = 'Smiley',
+  buddyColor = '#0CA4FD',
+  equippedHat = 'none',
 }: SmileyStageProps) {
   const media = EXPRESSION_MEDIA[expression] || EXPRESSION_MEDIA.happy;
   const halo = EXPRESSION_HALO[expression] || EXPRESSION_HALO.happy;
+  const colorOpt = getBuddyColorOption(buddyColor);
+  const hat = getHatById(equippedHat);
 
   const statusText = isThinking
     ? 'Thinking...'
@@ -72,9 +81,11 @@ export function SmileyStage({
     <div className="flex flex-col items-center justify-center w-full select-none">
       {/* Subtle unboxed status line */}
       <div className="flex items-center justify-center gap-2 text-xs sm:text-sm text-[#496A79] mb-3 sm:mb-4">
-        <span className="font-semibold text-[#0D2532]">{statusText}</span>
+        <span className="font-semibold text-[#0D2532]">{buddyName}</span>
         <span aria-hidden="true">·</span>
-        <span className="truncate max-w-[200px] sm:max-w-xs">{currentActivity}</span>
+        <span className="font-medium text-[#0D2532]">{statusText}</span>
+        <span aria-hidden="true">·</span>
+        <span className="truncate max-w-[160px] sm:max-w-xs">{currentActivity}</span>
         {activeMediaMode !== 'none' && (
           <>
             <span aria-hidden="true">·</span>
@@ -98,8 +109,12 @@ export function SmileyStage({
       <button
         type="button"
         onClick={onPoke}
-        aria-label="Tap Smiley to poke and trigger a goofy reaction"
-        className={`relative flex items-center justify-center rounded-full transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0092AD] ${halo} ${
+        aria-label={`Tap ${buddyName} to poke and trigger a goofy reaction`}
+        style={{
+          borderColor: colorOpt.hex,
+          boxShadow: `0 12px 32px -12px ${colorOpt.hex}55`,
+        }}
+        className={`relative flex items-center justify-center rounded-full border-4 transition-colors duration-300 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#0092AD] ${halo} ${
           isListening ? 'ring-4 ring-[#00B8D4]/50' : ''
         } ${
           compact
@@ -107,10 +122,19 @@ export function SmileyStage({
             : 'w-[250px] h-[250px] sm:w-[320px] sm:h-[320px] lg:w-[368px] lg:h-[368px]'
         }`}
       >
+        {equippedHat !== 'none' && (
+          <span
+            aria-label={`Wearing ${hat.name}`}
+            title={hat.name}
+            className="absolute -top-4 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-1 rounded-full bg-white border-2 border-[#DCE8F0] px-2.5 py-0.5 shadow-sm text-lg leading-none"
+          >
+            <span>{hat.emoji}</span>
+          </span>
+        )}
         <div className="relative z-10 flex items-center justify-center w-[92%] h-[92%]">
           <img
             src={media.src}
-            alt={media.alt}
+            alt={`${buddyName} ${media.alt.replace(/^Smiley\s+/i, '')}`}
             referrerPolicy="no-referrer"
             draggable={false}
             className="w-full h-full object-contain drop-shadow-[0_14px_26px_rgba(0,106,130,0.18)]"
@@ -136,7 +160,7 @@ export function SmileyStage({
             </button>
           ) : (
             <span className="inline-flex items-center gap-1 text-xs text-[#648291]">
-              {!isListening && !isThinking && 'Tap Smiley to poke'}
+              {!isListening && !isThinking && `Tap ${buddyName} to poke`}
             </span>
           )}
 

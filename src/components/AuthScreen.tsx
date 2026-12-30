@@ -63,7 +63,11 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
 
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmileyBuddy',
+        },
         body: JSON.stringify(payload),
       });
 
@@ -233,6 +237,9 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
               </>
             )}
           </button>
+          <p className="text-center text-xs text-[#5C7A89]">
+            Stays remembered safely on this device until you sign out.
+          </p>
         </form>
       </div>
     </div>

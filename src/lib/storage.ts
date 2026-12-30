@@ -50,6 +50,18 @@ export const DEFAULT_STATE: CompanionState = {
     browserPitch: 1.08,
     browserRate: 1.02,
   },
+  buddyName: 'Smiley',
+  buddyColor: '#0CA4FD',
+  coins: 50,
+  ownedHats: ['none'],
+  equippedHat: 'none',
+  ownedThemes: ['sky'],
+  equippedTheme: 'sky',
+  streakCount: 0,
+  lastCheckInDate: '',
+  unlockedJokes: [],
+  highScoreWaffles: 0,
+  highScoreWins: 0,
 };
 
 export function loadCompanionState(): CompanionState {
@@ -76,6 +88,18 @@ export function loadCompanionState(): CompanionState {
         ...DEFAULT_STATE.voiceSettings,
         ...(parsed.voiceSettings || {}),
       },
+      buddyName: parsed.buddyName || DEFAULT_STATE.buddyName,
+      buddyColor: parsed.buddyColor || DEFAULT_STATE.buddyColor,
+      coins: typeof parsed.coins === 'number' ? parsed.coins : DEFAULT_STATE.coins,
+      ownedHats: Array.isArray(parsed.ownedHats) && parsed.ownedHats.length ? parsed.ownedHats : ['none'],
+      equippedHat: parsed.equippedHat || 'none',
+      ownedThemes: Array.isArray(parsed.ownedThemes) && parsed.ownedThemes.length ? parsed.ownedThemes : ['sky'],
+      equippedTheme: parsed.equippedTheme || 'sky',
+      streakCount: typeof parsed.streakCount === 'number' ? parsed.streakCount : 0,
+      lastCheckInDate: parsed.lastCheckInDate || '',
+      unlockedJokes: Array.isArray(parsed.unlockedJokes) ? parsed.unlockedJokes : [],
+      highScoreWaffles: typeof parsed.highScoreWaffles === 'number' ? parsed.highScoreWaffles : 0,
+      highScoreWins: typeof parsed.highScoreWins === 'number' ? parsed.highScoreWins : 0,
     };
   } catch {
     return DEFAULT_STATE;

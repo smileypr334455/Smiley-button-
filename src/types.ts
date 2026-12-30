@@ -17,7 +17,7 @@ export type SfxType =
   | 'grump'
   | 'gasp';
 
-export type AppTab = 'hangout' | 'screen' | 'memory' | 'device';
+export type AppTab = 'hangout' | 'play' | 'shop' | 'screen' | 'memory' | 'device';
 
 export interface UserProfile {
   id: string;
@@ -77,6 +77,18 @@ export interface CompanionState {
   currentExpression: Expression;
   currentActivity: string;
   voiceSettings: VoiceSettings;
+  buddyName: string;
+  buddyColor: string;
+  coins: number;
+  ownedHats: string[];
+  equippedHat: string;
+  ownedThemes: string[];
+  equippedTheme: string;
+  streakCount: number;
+  lastCheckInDate: string;
+  unlockedJokes: string[];
+  highScoreWaffles: number;
+  highScoreWins: number;
 }
 
 export interface DeviceCapabilities {

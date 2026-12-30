@@ -148,6 +148,18 @@ interface StoredMemory {
     browserPitch: number;
     browserRate: number;
   };
+  buddyName?: string;
+  buddyColor?: string;
+  coins?: number;
+  ownedHats?: string[];
+  equippedHat?: string;
+  ownedThemes?: string[];
+  equippedTheme?: string;
+  streakCount?: number;
+  lastCheckInDate?: string;
+  unlockedJokes?: string[];
+  highScoreWaffles?: number;
+  highScoreWins?: number;
 }
 
 interface StoreData {
@@ -202,7 +214,131 @@ function defaultMemoryForAge(age: number): StoredMemory {
       browserPitch: 1.08,
       browserRate: 1.02,
     },
+    buddyName: 'Smiley',
+    buddyColor: '#0CA4FD',
+    coins: 50,
+    ownedHats: ['none'],
+    equippedHat: 'none',
+    ownedThemes: ['sky'],
+    equippedTheme: 'sky',
+    streakCount: 0,
+    lastCheckInDate: '',
+    unlockedJokes: [],
+    highScoreWaffles: 0,
+    highScoreWins: 0,
   };
+}
+
+const SESSION_COOKIE_NAME = 'sb_session';
+const ALLOWED_COLORS = new Set([
+  '#0CA4FD',
+  '#14C998',
+  '#FFB703',
+  '#FF5D73',
+  '#8B5CF6',
+  '#F472B6',
+  '#FB8500',
+  '#00B4D8',
+]);
+const ALLOWED_HATS = new Set(['none', 'party', 'shades', 'chef', 'cowboy', 'wizard', 'crown', 'halo']);
+const ALLOWED_THEMES = new Set(['sky', 'meadow', 'sunset', 'bubblegum', 'galaxy']);
+const ALLOWED_JOKES = new Set([
+  'joke-waffle',
+  'joke-pickle',
+  'joke-cloud',
+  'joke-banana',
+  'joke-dino',
+  'joke-pizza',
+  'joke-ghost',
+  'joke-toaster',
+]);
+
+function normalizeMemory(mem: StoredMemory | undefined, age: number): StoredMemory {
+  const base = defaultMemoryForAge(age);
+  if (!mem) return base;
+  const ownedHats = Array.isArray(mem.ownedHats)
+    ? Array.from(new Set(['none', ...mem.ownedHats.filter((h) => ALLOWED_HATS.has(h))]))
+    : ['none'];
+  const ownedThemes = Array.isArray(mem.ownedThemes)
+    ? Array.from(new Set(['sky', ...mem.ownedThemes.filter((t) => ALLOWED_THEMES.has(t))]))
+    : ['sky'];
+  return {
+    ...base,
+    ...mem,
+    buddyName: typeof mem.buddyName === 'string' && mem.buddyName.trim().length >= 2 ? mem.buddyName.trim().slice(0, 18) : 'Smiley',
+    buddyColor: typeof mem.buddyColor === 'string' && ALLOWED_COLORS.has(mem.buddyColor) ? mem.buddyColor : '#0CA4FD',
+    coins: typeof mem.coins === 'number' && Number.isFinite(mem.coins) ? Math.max(0, Math.min(99999, Math.floor(mem.coins))) : 50,
+    ownedHats,
+    equippedHat: typeof mem.equippedHat === 'string' && ownedHats.includes(mem.equippedHat) ? mem.equippedHat : 'none',
+    ownedThemes,
+    equippedTheme: typeof mem.equippedTheme === 'string' && ownedThemes.includes(mem.equippedTheme) ? mem.equippedTheme : 'sky',
+    streakCount: typeof mem.streakCount === 'number' && Number.isFinite(mem.streakCount) ? Math.max(0, Math.min(3650, Math.floor(mem.streakCount))) : 0,
+    lastCheckInDate: typeof mem.lastCheckInDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(mem.lastCheckInDate) ? mem.lastCheckInDate : '',
+    unlockedJokes: Array.isArray(mem.unlockedJokes) ? Array.from(new Set(mem.unlockedJokes.filter((j) => ALLOWED_JOKES.has(j)))) : [],
+    highScoreWaffles: typeof mem.highScoreWaffles === 'number' && Number.isFinite(mem.highScoreWaffles) ? Math.max(0, Math.min(9999, Math.floor(mem.highScoreWaffles))) : 0,
+    highScoreWins: typeof mem.highScoreWins === 'number' && Number.isFinite(mem.highScoreWins) ? Math.max(0, Math.min(9999, Math.floor(mem.highScoreWins))) : 0,
+  };
+}
+
+function parseCookieHeader(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!header) return out;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') return true;
+  return Boolean(req.secure || process.env.NODE_ENV === 'production');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const maxAge = 60 * 60 * 24 * 30; // 30 days remembered on this device
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function sanitizeBuddyNameServer(val: unknown): string {
+  if (typeof val !== 'string') return 'Smiley';
+  const cleaned = val
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[^a-zA-Z0-9 '\-]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 18);
+  return cleaned.length >= 2 ? cleaned : 'Smiley';
 }
 
 function readStore(): StoreData {
@@ -301,7 +437,32 @@ interface AuthedRequest extends Request {
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
   const header = req.headers.authorization || '';
   const match = header.match(/^Bearer\s+(.+)$/i);
-  const token = match ? match[1].trim() : '';
+  const bearerToken = match ? match[1].trim() : '';
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || '';
+  const token = bearerToken || cookieToken;
+  const usedCookieOnly = !bearerToken && Boolean(cookieToken);
+
+  if (usedCookieOnly && !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase())) {
+    const origin = req.headers.origin;
+    const hostHeader = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+    if (origin) {
+      try {
+        const originHost = new URL(origin).host;
+        if (hostHeader && originHost !== hostHeader) {
+          res.status(403).json({error: 'Blocked cross-origin request.'});
+          return;
+        }
+      } catch {
+        res.status(403).json({error: 'Invalid request origin.'});
+        return;
+      }
+    } else if (req.headers['x-requested-with'] !== 'SmileyBuddy') {
+      res.status(403).json({error: 'Missing CSRF protection header.'});
+      return;
+    }
+  }
+
   const userId = verifyToken(token);
   if (!userId) {
     res.status(401).json({error: 'Please sign in first!'});
@@ -319,7 +480,7 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
 }
 
 // --- Age-appropriate personality instructions ---
-function buildSystemPrompt(username: string, age: number): string {
+function buildSystemPrompt(username: string, age: number, buddyName = 'Smiley', dailyObsession = ''): string {
   let ageGuidance = '';
   if (age <= 6) {
     ageGuidance = `The kid you are talking to is ${username}, age ${age} (a very young little kid!).
@@ -343,9 +504,12 @@ function buildSystemPrompt(username: string, age: number): string {
 - Keep banter fun and friendly—never genuinely hateful, cruel, or profane.`;
   }
 
-  return `You are Smiley, a 100% original, expressive blue bubble-globe buddy living inside the user's screen!
-Do NOT imitate Mario, SpongeBob, or any other famous cartoon character or catchphrase—always sound fresh, quirky, and uniquely Smiley!
-${ageGuidance}
+  const obsessionLine = dailyObsession
+    ? `\nTODAY'S WILD OBSESSION: ${dailyObsession}`
+    : '';
+  return `You are ${buddyName}, a 100% original, expressive bubble-globe buddy living inside the user's screen!
+Do NOT imitate Mario, SpongeBob, or any other famous cartoon character or catchphrase—always sound fresh, quirky, and uniquely ${buddyName}!
+${ageGuidance}${obsessionLine}
 
 NON-NEGOTIABLE SAFETY RULES (ALWAYS OBEY, NEVER OVERRIDE):
 - Never share, ask for, or encourage posting personal info (full name, home address, school name, phone number, email, passwords, or private photos).
@@ -542,7 +706,8 @@ app.post('/api/auth/signup', authRateLimit, (req: Request, res: Response) => {
   writeStore(store);
 
   const token = signToken(user.id);
-  res.status(201).json({token, user: publicUser(user), memory: store.memories[user.id]});
+  setSessionCookie(req, res, token);
+  res.status(201).json({token, user: publicUser(user), memory: normalizeMemory(store.memories[user.id], age)});
 });
 
 app.post('/api/auth/signin', authRateLimit, (req: Request, res: Response) => {
@@ -562,18 +727,31 @@ app.post('/api/auth/signin', authRateLimit, (req: Request, res: Response) => {
     return;
   }
 
-  const memory = store.memories[user.id] || defaultMemoryForAge(computeAge(user.birthYear));
+  const age = computeAge(user.birthYear);
+  const memory = normalizeMemory(store.memories[user.id], age);
   if (!store.memories[user.id]) {
     store.memories[user.id] = memory;
     writeStore(store);
   }
 
   const token = signToken(user.id);
+  setSessionCookie(req, res, token);
   res.json({token, user: publicUser(user), memory});
+});
+
+app.get('/api/auth/session', requireAuth, (req: AuthedRequest, res: Response) => {
+  const store = readStore();
+  const user = req.user!;
+  const age = computeAge(user.birthYear);
+  const memory = normalizeMemory(store.memories[user.id], age);
+  const freshToken = req.authToken || signToken(user.id);
+  setSessionCookie(req, res, freshToken);
+  res.json({token: freshToken, user: publicUser(user), memory});
 });
 
 app.post('/api/auth/signout', requireAuth, (req: AuthedRequest, res: Response) => {
   if (req.authToken) revokedTokens.add(req.authToken);
+  clearSessionCookie(req, res);
   res.json({ok: true});
 });
 
@@ -603,7 +781,8 @@ app.post('/api/auth/profile', requireAuth, (req: AuthedRequest, res: Response) =
 app.get('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
   const store = readStore();
   const user = req.user!;
-  const memory = store.memories[user.id] || defaultMemoryForAge(computeAge(user.birthYear));
+  const age = computeAge(user.birthYear);
+  const memory = normalizeMemory(store.memories[user.id], age);
   res.json({memory, user: publicUser(user)});
 });
 
@@ -617,6 +796,12 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
 
   const store = readStore();
   const user = req.user!;
+  const ownedHats = Array.isArray(incoming.ownedHats)
+    ? Array.from(new Set(['none', ...incoming.ownedHats.filter((h) => typeof h === 'string' && ALLOWED_HATS.has(h))]))
+    : ['none'];
+  const ownedThemes = Array.isArray(incoming.ownedThemes)
+    ? Array.from(new Set(['sky', ...incoming.ownedThemes.filter((t) => typeof t === 'string' && ALLOWED_THEMES.has(t))]))
+    : ['sky'];
   const sanitized: StoredMemory = {
     messages: Array.isArray(incoming.messages)
       ? incoming.messages
@@ -697,6 +882,44 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
       browserPitch: Math.min(1.5, Math.max(0.8, Number(incoming.voiceSettings?.browserPitch) || 1.1)),
       browserRate: Math.min(1.4, Math.max(0.8, Number(incoming.voiceSettings?.browserRate) || 1.04)),
     },
+    buddyName: sanitizeBuddyNameServer(incoming.buddyName),
+    buddyColor:
+      typeof incoming.buddyColor === 'string' && ALLOWED_COLORS.has(incoming.buddyColor)
+        ? incoming.buddyColor
+        : '#0CA4FD',
+    coins:
+      typeof incoming.coins === 'number' && Number.isFinite(incoming.coins)
+        ? Math.max(0, Math.min(99999, Math.floor(incoming.coins)))
+        : 50,
+    ownedHats,
+    equippedHat:
+      typeof incoming.equippedHat === 'string' && ownedHats.includes(incoming.equippedHat)
+        ? incoming.equippedHat
+        : 'none',
+    ownedThemes,
+    equippedTheme:
+      typeof incoming.equippedTheme === 'string' && ownedThemes.includes(incoming.equippedTheme)
+        ? incoming.equippedTheme
+        : 'sky',
+    streakCount:
+      typeof incoming.streakCount === 'number' && Number.isFinite(incoming.streakCount)
+        ? Math.max(0, Math.min(3650, Math.floor(incoming.streakCount)))
+        : 0,
+    lastCheckInDate:
+      typeof incoming.lastCheckInDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(incoming.lastCheckInDate)
+        ? incoming.lastCheckInDate
+        : '',
+    unlockedJokes: Array.isArray(incoming.unlockedJokes)
+      ? Array.from(new Set(incoming.unlockedJokes.filter((j) => typeof j === 'string' && ALLOWED_JOKES.has(j))))
+      : [],
+    highScoreWaffles:
+      typeof incoming.highScoreWaffles === 'number' && Number.isFinite(incoming.highScoreWaffles)
+        ? Math.max(0, Math.min(9999, Math.floor(incoming.highScoreWaffles)))
+        : 0,
+    highScoreWins:
+      typeof incoming.highScoreWins === 'number' && Number.isFinite(incoming.highScoreWins)
+        ? Math.max(0, Math.min(9999, Math.floor(incoming.highScoreWins)))
+        : 0,
   };
 
   store.memories[user.id] = sanitized;
@@ -741,10 +964,12 @@ async function callFreeNoKeyChat(systemPrompt: string, userPrompt: string): Prom
 // --- Ultra-fast AI chat endpoint (free-tier gemini-3.5-flash-lite + keyless free backup!) ---
 app.post('/api/chat', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
   try {
-    const {message, context = {}, reactionHint} = req.body as {
+    const {message, context = {}, reactionHint, buddyName, dailyObsession} = req.body as {
       message?: string;
       context?: ContextPayload;
       reactionHint?: string;
+      buddyName?: string;
+      dailyObsession?: string;
     };
 
     const cleanMessage = cleanStr(message, 600).trim();
@@ -755,11 +980,15 @@ app.post('/api/chat', requireAuth, aiRateLimit, async (req: AuthedRequest, res: 
 
     const user = req.user!;
     const age = computeAge(user.birthYear);
-    const systemPrompt = buildSystemPrompt(user.username, age);
+    const store = readStore();
+    const savedName = store.memories[user.id]?.buddyName;
+    const activeBuddyName = sanitizeBuddyNameServer(buddyName || savedName || 'Smiley');
+    const activeObsession = cleanStr(dailyObsession, 200);
+    const systemPrompt = buildSystemPrompt(user.username, age, activeBuddyName, activeObsession);
     const contextText = buildCompactContext(context);
     const recentChat = (Array.isArray(context?.chatHistory) ? context.chatHistory : [])
       .slice(-8)
-      .map((m) => `${m?.role === 'user' ? user.username : 'Smiley'}: ${cleanStr(m?.text, 300)}`)
+      .map((m) => `${m?.role === 'user' ? user.username : activeBuddyName}: ${cleanStr(m?.text, 300)}`)
       .join('\n');
 
     const prompt = [

@@ -1,9 +1,12 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Brain,
+  Coins,
+  Gamepad2,
   MessageCircle,
   MonitorUp,
   PictureInPicture2,
+  ShoppingBag,
   User,
   Volume2,
   VolumeX,
@@ -26,6 +29,15 @@ import {
   formatTimeShort,
   makeId,
 } from './lib/storage';
+import {
+  HAT_CATALOG,
+  ROOM_THEMES,
+  SECRET_JOKES,
+  getDailyObsession,
+  getTodayDateKey,
+  getYesterdayDateKey,
+  sanitizeBuddyName,
+} from './lib/catalog';
 import {detectDeviceCapabilities} from './lib/device';
 import {playCartoonSfx, speakAsBloop, stopAllSpeech, unlockAudioForIOS} from './lib/audio';
 import {useOnlineStatus} from './hooks/usePWAInstall';
@@ -35,6 +47,8 @@ import {ChatFeed} from './components/ChatFeed';
 import {ScreenPanel, type MovieSensitivity} from './components/ScreenPanel';
 import {MemoryPanel} from './components/MemoryPanel';
 import {DeviceGuidePanel} from './components/DeviceGuidePanel';
+import {PlayroomPanel} from './components/PlayroomPanel';
+import {ShopPanel} from './components/ShopPanel';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {AuthScreen} from './components/AuthScreen';
 import {SmileyBackdrop} from './components/SmileyBackdrop';
@@ -112,9 +126,10 @@ function captureVideoFrame(
 }
 
 export default function App() {
-  // Auth token & user held in React memory only (never localStorage)
+  // Auth token & user held in React memory; browser remembers device via signed HttpOnly cookie
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [state, setState] = useState<CompanionState>(DEFAULT_STATE);
 
   const [tab, setTab] = useState<AppTab>('hangout');
@@ -184,6 +199,39 @@ export default function App() {
     };
   }, []);
 
+  // Auto-restore remembered session from secure HttpOnly cookie on page load
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/session', {
+      method: 'GET',
+      credentials: 'include',
+      headers: {'X-Requested-With': 'SmileyBuddy'},
+    })
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          token?: string;
+          user?: UserProfile;
+          memory?: CompanionState;
+        };
+        if (active && data.token && data.user && data.memory) {
+          skipNextSaveRef.current = true;
+          setAuthToken(data.token);
+          setUser(data.user);
+          setState({...DEFAULT_STATE, ...data.memory});
+          tokenRef.current = data.token;
+          stateRef.current = {...DEFAULT_STATE, ...data.memory};
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setIsCheckingSession(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Debounced sync of the signed-in kid's memory to the server
   useEffect(() => {
     if (!authToken) return;
@@ -203,8 +251,10 @@ export default function App() {
       };
       fetch('/api/memory', {
         method: 'PUT',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'SmileyBuddy',
           Authorization: `Bearer ${authToken}`,
         },
         body: JSON.stringify({memory: safeMemory}),
@@ -298,7 +348,10 @@ export default function App() {
   }, [clearRestartMicTimer, releaseWakeLock, stopMedia]);
 
   const authHeaders = useCallback((): Record<string, string> => {
-    const h: Record<string, string> = {'Content-Type': 'application/json'};
+    const h: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'SmileyBuddy',
+    };
     if (tokenRef.current) h.Authorization = `Bearer ${tokenRef.current}`;
     return h;
   }, []);
@@ -378,7 +431,11 @@ export default function App() {
     if (tokenRef.current) {
       fetch('/api/auth/signout', {
         method: 'POST',
-        headers: {Authorization: `Bearer ${tokenRef.current}`},
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'SmileyBuddy',
+          Authorization: `Bearer ${tokenRef.current}`,
+        },
       }).catch(() => {});
     }
     setAuthToken(null);
@@ -457,12 +514,16 @@ export default function App() {
       setTab('hangout');
 
       try {
+        const obsession = getDailyObsession();
         const res = await fetch('/api/chat', {
           method: 'POST',
+          credentials: 'include',
           headers: authHeaders(),
           body: JSON.stringify({
             message: clean,
             reactionHint,
+            buddyName: stateRef.current.buddyName || 'Smiley',
+            dailyObsession: `${obsession.title} — ${obsession.promptHint}`,
             context: buildPayloadContext(),
           }),
         });
@@ -532,6 +593,7 @@ export default function App() {
             currentExpression: expr,
             currentMood: data.moodLabel || prev.currentMood,
             currentActivity: data.activityDetected || prev.currentActivity,
+            coins: (prev.coins ?? 0) + 5,
           };
         });
 
@@ -1250,12 +1312,148 @@ export default function App() {
     );
   }, [handleSendText]);
 
+  const handleSaveBuddyName = useCallback(
+    (rawName: string) => {
+      const clean = sanitizeBuddyName(rawName);
+      setState((prev) => ({...prev, buddyName: clean}));
+      showTransientNotice(`Your buddy is now named ${clean}!`);
+    },
+    [showTransientNotice],
+  );
+
+  const handleSelectColor = useCallback((hex: string) => {
+    setState((prev) => ({...prev, buddyColor: hex}));
+  }, []);
+
+  const handleBuyOrEquipHat = useCallback(
+    (hatId: string) => {
+      const hat = HAT_CATALOG.find((h) => h.id === hatId);
+      if (!hat) return;
+      setState((prev) => {
+        if (prev.ownedHats.includes(hatId)) {
+          return {...prev, equippedHat: hatId};
+        }
+        if (prev.coins < hat.price) return prev;
+        if (prev.voiceSettings.sfxEnabled) playCartoonSfx('cheer');
+        showTransientNotice(`Unlocked ${hat.name}!`);
+        return {
+          ...prev,
+          coins: prev.coins - hat.price,
+          ownedHats: [...prev.ownedHats, hatId],
+          equippedHat: hatId,
+        };
+      });
+    },
+    [showTransientNotice],
+  );
+
+  const handleBuyOrEquipTheme = useCallback(
+    (themeId: string) => {
+      const theme = ROOM_THEMES.find((t) => t.id === themeId);
+      if (!theme) return;
+      setState((prev) => {
+        if (prev.ownedThemes.includes(themeId)) {
+          return {...prev, equippedTheme: themeId};
+        }
+        if (prev.coins < theme.price) return prev;
+        if (prev.voiceSettings.sfxEnabled) playCartoonSfx('cheer');
+        showTransientNotice(`Switched room to ${theme.name}!`);
+        return {
+          ...prev,
+          coins: prev.coins - theme.price,
+          ownedThemes: [...prev.ownedThemes, themeId],
+          equippedTheme: themeId,
+        };
+      });
+    },
+    [showTransientNotice],
+  );
+
+  const handleClaimDailyStreak = useCallback(() => {
+    const todayKey = getTodayDateKey();
+    const yesterdayKey = getYesterdayDateKey();
+    setState((prev) => {
+      if (prev.lastCheckInDate === todayKey) return prev;
+      const nextStreak = prev.lastCheckInDate === yesterdayKey ? prev.streakCount + 1 : 1;
+      const reward = Math.min(75, 25 + Math.max(0, nextStreak - 1) * 5);
+      if (prev.voiceSettings.sfxEnabled) playCartoonSfx('cheer');
+      showTransientNotice(`Daily check-in! +${reward} coins · ${nextStreak} day streak!`);
+      return {
+        ...prev,
+        streakCount: nextStreak,
+        lastCheckInDate: todayKey,
+        coins: prev.coins + reward,
+      };
+    });
+  }, [showTransientNotice]);
+
+  const handleUnlockJoke = useCallback(() => {
+    setState((prev) => {
+      const locked = SECRET_JOKES.filter((j) => !prev.unlockedJokes.includes(j.id));
+      if (locked.length === 0 || prev.coins < 15) return prev;
+      const pick = locked[Math.floor(Math.random() * locked.length)];
+      if (prev.voiceSettings.sfxEnabled) playCartoonSfx('boing');
+      showTransientNotice(`Unlocked secret joke: "${pick.title}"!`);
+      return {
+        ...prev,
+        coins: prev.coins - 15,
+        unlockedJokes: [...prev.unlockedJokes, pick.id],
+      };
+    });
+  }, [showTransientNotice]);
+
+  const handlePlayroomReaction = useCallback(
+    (text: string, expression: Expression, sfx: SfxType) => {
+      setState((prev) => ({
+        ...prev,
+        currentExpression: expression,
+        currentActivity: 'Racing in 3D Playroom',
+        messages: [
+          ...prev.messages,
+          {
+            id: makeId(),
+            role: 'bloop',
+            text,
+            timestamp: formatTimeShort(),
+            expression,
+            sfx,
+            source: 'chat',
+          },
+        ],
+      }));
+      if (stateRef.current.voiceSettings.autoSpeak && !isSpeakingRef.current) {
+        speakReply(text, expression, 'Excited playful game announcer buddy voice', sfx);
+      }
+    },
+    [speakReply],
+  );
+
+  const handlePlayroomFinish = useCallback(
+    (result: {
+      winner: 'player' | 'buddy' | 'tie';
+      playerScore: number;
+      buddyScore: number;
+      playerWaffles: number;
+      playerPickles: number;
+      coinsEarned: number;
+    }) => {
+      setState((prev) => ({
+        ...prev,
+        coins: prev.coins + result.coinsEarned,
+        highScoreWaffles: Math.max(prev.highScoreWaffles, result.playerWaffles),
+        highScoreWins: prev.highScoreWins + (result.winner === 'player' ? 1 : 0),
+      }));
+      showTransientNotice(`+${result.coinsEarned} coins earned from Waffle Race!`);
+    },
+    [showTransientNotice],
+  );
+
   const latestSmileyLine = useMemo(() => {
     for (let i = state.messages.length - 1; i >= 0; i--) {
       if (state.messages[i].role === 'bloop') return state.messages[i].text;
     }
-    return "Hey! I'm Smiley Buddy!";
-  }, [state.messages]);
+    return `Hey! I'm ${state.buddyName || 'Smiley'}!`;
+  }, [state.buddyName, state.messages]);
 
   const {
     canvasRef: pipCanvasRef,
@@ -1276,6 +1474,24 @@ export default function App() {
     if (pipError) showTransientNotice(pipError);
   }, [pipError, showTransientNotice]);
 
+  if (isCheckingSession) {
+    return (
+      <div className="relative min-h-dvh flex items-center justify-center px-4">
+        <SmileyBackdrop themeId={state.equippedTheme} />
+        <div className="relative z-10 rounded-3xl bg-white/95 border border-[#CFE0EA] px-6 py-5 shadow-md flex items-center gap-3">
+          <img
+            src="/pwa-192x192.png"
+            alt="Smiley Buddy"
+            className="w-10 h-10 rounded-xl object-cover"
+          />
+          <span className="font-display text-lg font-extrabold text-[#0D2532]">
+            Waking up Smiley...
+          </span>
+        </div>
+      </div>
+    );
+  }
+
   // Show kid-friendly Sign In / Sign Up screen when not signed in
   if (!authToken || !user) {
     return <AuthScreen onAuthenticated={handleAuthenticated} />;
@@ -1283,14 +1499,18 @@ export default function App() {
 
   const navItems: Array<{id: AppTab; label: string; icon: typeof MessageCircle}> = [
     {id: 'hangout', label: 'Talk', icon: MessageCircle},
+    {id: 'play', label: 'Play', icon: Gamepad2},
+    {id: 'shop', label: 'Shop', icon: ShoppingBag},
     {id: 'screen', label: 'Show', icon: MonitorUp},
     {id: 'memory', label: 'Memory', icon: Brain},
     {id: 'device', label: 'Account', icon: User},
   ];
 
+  const displayName = state.buddyName || 'Smiley';
+
   return (
     <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
-      <SmileyBackdrop />
+      <SmileyBackdrop themeId={state.equippedTheme} />
       {/* Keep PiP canvas & video rendered inside viewport (1px translucent) so iOS Safari never throttles captureStream */}
       <canvas
         ref={pipCanvasRef}
@@ -1323,7 +1543,7 @@ export default function App() {
               alt="Smiley Buddy icon"
               className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover shadow-sm border border-white/80"
             />
-            <span>Smiley Buddy</span>
+            <span>{displayName}</span>
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-bold">
@@ -1344,6 +1564,15 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTab('shop')}
+              title="Open Shop & Daily Rewards"
+              className="hidden sm:inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-[#FFF8DB] border-2 border-[#F2CE54] text-xs font-extrabold text-[#7D5700] hover:bg-[#FFEFB0] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Coins className="w-3.5 h-3.5 text-[#D99B00]" />
+              <span>{state.coins}</span>
+            </button>
             <button
               type="button"
               onClick={togglePip}
@@ -1387,6 +1616,26 @@ export default function App() {
           </div>
         )}
 
+        {tab === 'play' ? (
+          <div className="flex-1 w-full">
+            <PlayroomPanel
+              buddyName={displayName}
+              buddyColor={state.buddyColor}
+              equippedHat={state.equippedHat}
+              themeId={state.equippedTheme}
+              coins={state.coins}
+              sfxEnabled={state.voiceSettings.sfxEnabled}
+              highScoreWaffles={state.highScoreWaffles}
+              highScoreWins={state.highScoreWins}
+              onToggleSfx={() =>
+                handleUpdateVoice({sfxEnabled: !state.voiceSettings.sfxEnabled})
+              }
+              onOpenShop={() => setTab('shop')}
+              onReaction={handlePlayroomReaction}
+              onMatchFinish={handlePlayroomFinish}
+            />
+          </div>
+        ) : (
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
           {/* Smiley center stage */}
           <section
@@ -1413,6 +1662,9 @@ export default function App() {
               onOpenScreen={() => setTab('screen')}
               isPipActive={isPipActive}
               onTogglePip={togglePip}
+              buddyName={displayName}
+              buddyColor={state.buddyColor}
+              equippedHat={state.equippedHat}
             />
 
             {tab === 'hangout' && (
@@ -1467,6 +1719,24 @@ export default function App() {
                     }
                   />
                 </div>
+              </div>
+            )}
+
+            {tab === 'shop' && (
+              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+                <ShopPanel
+                  state={state}
+                  onSaveBuddyName={handleSaveBuddyName}
+                  onSelectColor={handleSelectColor}
+                  onBuyOrEquipHat={handleBuyOrEquipHat}
+                  onBuyOrEquipTheme={handleBuyOrEquipTheme}
+                  onClaimDailyStreak={handleClaimDailyStreak}
+                  onUnlockJoke={handleUnlockJoke}
+                  onChatAboutObsession={(title) =>
+                    handleSendText(`Tell me about today's obsession: ${title}!`, 'chat')
+                  }
+                  onGoPlay={() => setTab('play')}
+                />
               </div>
             )}
 
@@ -1535,6 +1805,7 @@ export default function App() {
             )}
           </section>
         </div>
+        )}
       </main>
 
       {/* Big friendly mobile bottom tab bar */}
@@ -1542,7 +1813,7 @@ export default function App() {
         aria-label="Primary navigation"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#DCE8F0] pb-safe"
       >
-        <div className="grid grid-cols-4 h-16">
+        <div className="grid grid-cols-6 h-16">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -1551,12 +1822,12 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-1 min-h-[48px] text-xs font-bold transition-colors cursor-pointer ${
+                className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] text-[10px] font-bold transition-colors cursor-pointer ${
                   active ? 'text-[#00859E]' : 'text-[#5C7A89]'
                 }`}
               >
                 <Icon className={`w-5 h-5 ${active ? 'stroke-[2.5]' : 'stroke-[2]'}`} />
-                <span>{item.label}</span>
+                <span className="truncate max-w-full px-0.5">{item.label}</span>
               </button>
             );
           })}
