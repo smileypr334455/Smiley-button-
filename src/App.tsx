@@ -1,0 +1,1505 @@
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  Brain,
+  MessageCircle,
+  MonitorUp,
+  PictureInPicture2,
+  User,
+  Volume2,
+  VolumeX,
+  WifiOff,
+} from 'lucide-react';
+import type {
+  AppTab,
+  ChatMessage,
+  CompanionState,
+  Expression,
+  ScreenObservation,
+  SfxType,
+  UserProfile,
+  VoiceSettings,
+} from './types';
+import {
+  DEFAULT_STATE,
+  exportMemoryJson,
+  formatDateTime,
+  formatTimeShort,
+  makeId,
+} from './lib/storage';
+import {detectDeviceCapabilities} from './lib/device';
+import {playCartoonSfx, speakAsBloop, stopAllSpeech, unlockAudioForIOS} from './lib/audio';
+import {useOnlineStatus} from './hooks/usePWAInstall';
+import {SmileyStage} from './components/SmileyStage';
+import {VoiceControls} from './components/VoiceControls';
+import {ChatFeed} from './components/ChatFeed';
+import {ScreenPanel, type MovieSensitivity} from './components/ScreenPanel';
+import {MemoryPanel} from './components/MemoryPanel';
+import {DeviceGuidePanel} from './components/DeviceGuidePanel';
+import {PWAInstallButton} from './components/PWAInstallButton';
+import {AuthScreen} from './components/AuthScreen';
+import {SmileyBackdrop} from './components/SmileyBackdrop';
+import {useSmileyPip} from './hooks/useSmileyPip';
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((e: {results: ArrayLike<ArrayLike<{transcript: string}>>}) => void) | null;
+  onerror: ((e: {error?: string}) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+const POKE_REACTIONS: Array<{
+  text: string;
+  expression: Expression;
+  sfx: SfxType;
+  mood: string;
+}> = [
+  {text: 'HEY! Quit poking my forehead, I just polished it!', expression: 'mad', sfx: 'grump', mood: 'Playfully annoyed'},
+  {text: 'Boing!! Okay fine, that tickled a tiny bit.', expression: 'excited', sfx: 'boing', mood: 'Tickled & goofy'},
+  {text: 'WHOA!! Don’t sneak up on me like that!', expression: 'shocked', sfx: 'gasp', mood: 'Startled silly'},
+  {text: 'Pffft... you’re lucky I’m too nice to stay mad!', expression: 'sigh', sfx: 'sigh', mood: 'Unbothered'},
+  {text: 'Whoa! Solid 11 out of 10 poke right there!', expression: 'happy', sfx: 'cheer', mood: 'Proud & goofy'},
+];
+
+function createThumbnailFromImage(dataUrl: string, maxWidth = 260): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, maxWidth / img.width);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve('');
+        return;
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', 0.65));
+    };
+    img.onerror = () => resolve('');
+    img.src = dataUrl;
+  });
+}
+
+function captureVideoFrame(
+  video: HTMLVideoElement,
+  maxWidth = 960,
+): {full: string; thumb: string} | null {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const fullScale = Math.min(1, maxWidth / video.videoWidth);
+  const fullCanvas = document.createElement('canvas');
+  fullCanvas.width = Math.max(1, Math.round(video.videoWidth * fullScale));
+  fullCanvas.height = Math.max(1, Math.round(video.videoHeight * fullScale));
+  const fctx = fullCanvas.getContext('2d');
+  if (!fctx) return null;
+  fctx.drawImage(video, 0, 0, fullCanvas.width, fullCanvas.height);
+
+  const thumbScale = Math.min(1, 260 / video.videoWidth);
+  const thumbCanvas = document.createElement('canvas');
+  thumbCanvas.width = Math.max(1, Math.round(video.videoWidth * thumbScale));
+  thumbCanvas.height = Math.max(1, Math.round(video.videoHeight * thumbScale));
+  const tctx = thumbCanvas.getContext('2d');
+  if (tctx) tctx.drawImage(video, 0, 0, thumbCanvas.width, thumbCanvas.height);
+
+  return {
+    full: fullCanvas.toDataURL('image/jpeg', 0.78),
+    thumb: thumbCanvas.toDataURL('image/jpeg', 0.62),
+  };
+}
+
+export default function App() {
+  // Auth token & user held in React memory only (never localStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [state, setState] = useState<CompanionState>(DEFAULT_STATE);
+
+  const [tab, setTab] = useState<AppTab>('hangout');
+  const [isThinking, setIsThinking] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [audioLevel, setAudioLevel] = useState(0);
+  const [isListening, setIsListening] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [handsFreeOn, setHandsFreeOn] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Screen / camera state
+  const [mediaMode, setMediaMode] = useState<'none' | 'screen' | 'camera'>('none');
+  const [autoIntervalSec, setAutoIntervalSec] = useState<number>(0);
+  const [movieMode, setMovieMode] = useState<boolean>(true);
+  const [movieSensitivity, setMovieSensitivity] = useState<MovieSensitivity>('normal');
+  const [isAnalyzingScreen, setIsAnalyzingScreen] = useState(false);
+  const [screenError, setScreenError] = useState<string | null>(null);
+  const [wasPausedByBackground, setWasPausedByBackground] = useState(false);
+
+  const capabilities = useMemo(() => detectDeviceCapabilities(), []);
+  const isOnline = useOnlineStatus();
+
+  const streamRef = useRef<MediaStream | null>(null);
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const transcriptRef = useRef('');
+  const pokeIdxRef = useRef(0);
+  const stateRef = useRef(state);
+  const tokenRef = useRef(authToken);
+  const handsFreeRef = useRef(false);
+  const wakeLockRef = useRef<{release: () => Promise<void>} | null>(null);
+  const restartMicTimerRef = useRef<number | null>(null);
+  const isSpeakingRef = useRef(false);
+  const isThinkingRef = useRef(false);
+  const isListeningRef = useRef(false);
+  const isAnalyzingScreenRef = useRef(false);
+  const prevTinyFrameRef = useRef<Uint8Array | null>(null);
+  const tinyCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastAutoReactAtRef = useRef<number>(0);
+  const startListeningRef = useRef<() => void>(() => {});
+  const autoTimerRef = useRef<number | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+  const skipNextSaveRef = useRef(false);
+
+  stateRef.current = state;
+  tokenRef.current = authToken;
+  handsFreeRef.current = handsFreeOn;
+  isSpeakingRef.current = isSpeaking;
+  isThinkingRef.current = isThinking;
+  isListeningRef.current = isListening;
+  isAnalyzingScreenRef.current = isAnalyzingScreen;
+
+  // Unlock Web Audio & reusable <audio> element on first tap/key
+  useEffect(() => {
+    const unlock = () => unlockAudioForIOS();
+    window.addEventListener('pointerdown', unlock, {passive: true});
+    window.addEventListener('keydown', unlock, {passive: true});
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Debounced sync of the signed-in kid's memory to the server
+  useEffect(() => {
+    if (!authToken) return;
+    if (skipNextSaveRef.current) {
+      skipNextSaveRef.current = false;
+      return;
+    }
+    if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      const safeMemory: CompanionState = {
+        ...stateRef.current,
+        messages: stateRef.current.messages.slice(-80).map((m) => ({
+          ...m,
+          imagePreview: undefined,
+        })),
+        observations: stateRef.current.observations.slice(-20),
+      };
+      fetch('/api/memory', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({memory: safeMemory}),
+      }).catch(() => {});
+    }, 900);
+
+    return () => {
+      if (saveTimerRef.current !== null) clearTimeout(saveTimerRef.current);
+    };
+  }, [state, authToken]);
+
+  useEffect(() => {
+    const vid = previewVideoRef.current;
+    if (vid && streamRef.current && vid.srcObject !== streamRef.current) {
+      vid.srcObject = streamRef.current;
+      vid.play().catch(() => {});
+    }
+  }, [tab, mediaMode]);
+
+  const showTransientNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => {
+      setNotice((curr) => (curr === msg ? null : curr));
+    }, 4500);
+  }, []);
+
+  const stopMedia = useCallback(() => {
+    if (autoTimerRef.current !== null) {
+      clearInterval(autoTimerRef.current);
+      autoTimerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      streamRef.current = null;
+    }
+    if (previewVideoRef.current) {
+      previewVideoRef.current.srcObject = null;
+    }
+    setMediaMode('none');
+  }, []);
+
+  const releaseWakeLock = useCallback(() => {
+    if (wakeLockRef.current) {
+      wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    try {
+      const nav = navigator as unknown as {
+        wakeLock?: {request: (type: 'screen') => Promise<{release: () => Promise<void>}>};
+      };
+      if (!nav.wakeLock || document.hidden || wakeLockRef.current) return;
+      wakeLockRef.current = await nav.wakeLock.request('screen');
+    } catch {
+      // Ignore if Wake Lock is unavailable or declined by OS power mode
+    }
+  }, []);
+
+  const clearRestartMicTimer = useCallback(() => {
+    if (restartMicTimerRef.current !== null) {
+      clearTimeout(restartMicTimerRef.current);
+      restartMicTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      handsFreeRef.current = false;
+      clearRestartMicTimer();
+      releaseWakeLock();
+      stopAllSpeech();
+      stopMedia();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+  }, [clearRestartMicTimer, releaseWakeLock, stopMedia]);
+
+  const authHeaders = useCallback((): Record<string, string> => {
+    const h: Record<string, string> = {'Content-Type': 'application/json'};
+    if (tokenRef.current) h.Authorization = `Bearer ${tokenRef.current}`;
+    return h;
+  }, []);
+
+  const speakReply = useCallback(
+    async (
+      text: string,
+      expression: Expression,
+      speechStyle?: string,
+      sfx?: SfxType,
+      forcePlay = false,
+    ) => {
+      await speakAsBloop({
+        text,
+        expression,
+        speechStyle,
+        sfx,
+        settings: stateRef.current.voiceSettings,
+        authToken: tokenRef.current || undefined,
+        forcePlay,
+        onSpeakingChange: setIsSpeaking,
+        onLevel: setAudioLevel,
+        onFallbackNotice: showTransientNotice,
+      });
+    },
+    [showTransientNotice],
+  );
+
+  const handleAuthenticated = useCallback(
+    (token: string, profile: UserProfile, memory: CompanionState) => {
+      skipNextSaveRef.current = true;
+      setAuthToken(token);
+      setUser(profile);
+      setState(memory);
+      setTab('hangout');
+      tokenRef.current = token;
+      stateRef.current = memory;
+
+      // Auto-greet the kid right as they sign in!
+      const last = memory.messages[memory.messages.length - 1];
+      if (last && last.role === 'bloop' && memory.voiceSettings.autoSpeak) {
+        window.setTimeout(() => {
+          speakAsBloop({
+            text: last.text,
+            expression: last.expression || 'excited',
+            speechStyle: last.speechStyle,
+            sfx: last.sfx || 'boing',
+            settings: memory.voiceSettings,
+            authToken: token,
+            onSpeakingChange: setIsSpeaking,
+            onLevel: setAudioLevel,
+            onFallbackNotice: showTransientNotice,
+          });
+        }, 120);
+      }
+    },
+    [showTransientNotice],
+  );
+
+  const handleSignOut = useCallback(async () => {
+    handsFreeRef.current = false;
+    setHandsFreeOn(false);
+    clearRestartMicTimer();
+    releaseWakeLock();
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // Ignore
+      }
+      recognitionRef.current = null;
+    }
+    setIsListening(false);
+    stopAllSpeech(setAudioLevel);
+    setIsSpeaking(false);
+    stopMedia();
+    if (tokenRef.current) {
+      fetch('/api/auth/signout', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${tokenRef.current}`},
+      }).catch(() => {});
+    }
+    setAuthToken(null);
+    setUser(null);
+    setState(DEFAULT_STATE);
+    setTab('hangout');
+  }, [clearRestartMicTimer, releaseWakeLock, stopMedia]);
+
+  const handleUpdateBirthYear = useCallback(
+    async (birthYear: number) => {
+      if (!tokenRef.current) return;
+      try {
+        const res = await fetch('/api/auth/profile', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({birthYear}),
+        });
+        const data = (await res.json()) as {user?: UserProfile; error?: string};
+        if (!res.ok || !data.user) {
+          showTransientNotice(data.error || 'Could not update birth year.');
+          return;
+        }
+        setUser(data.user);
+        showTransientNotice(`Updated! Smiley will now talk like you're ${data.user.age}!`);
+      } catch {
+        showTransientNotice('Could not update birth year.');
+      }
+    },
+    [authHeaders, showTransientNotice],
+  );
+
+  const buildPayloadContext = useCallback(() => {
+    const s = stateRef.current;
+    return {
+      currentMood: s.currentMood,
+      currentActivity: s.currentActivity,
+      personalityTraits: s.personalityTraits,
+      memoryFacts: s.memoryFacts,
+      recentObservations: s.observations.slice(-6).map((o) => ({
+        timestamp: o.timestamp,
+        summary: o.summary,
+        source: o.source,
+      })),
+      recentActivities: s.activities.slice(-6).map((a) => ({
+        title: a.title,
+        note: a.note,
+        timestamp: a.timestamp,
+      })),
+      chatHistory: s.messages.slice(-8).map((m) => ({
+        role: m.role,
+        text: m.text,
+      })),
+    };
+  }, []);
+
+  // Fast chat turn (~0.6s reply!)
+  const handleSendText = useCallback(
+    async (text: string, source: 'chat' | 'voice' = 'chat', reactionHint?: string) => {
+      const clean = text.trim();
+      if (!clean || !tokenRef.current) return;
+      unlockAudioForIOS();
+
+      const userMsg: ChatMessage = {
+        id: makeId(),
+        role: 'user',
+        text: clean,
+        timestamp: formatTimeShort(),
+        source,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        messages: [...prev.messages, userMsg],
+      }));
+      setIsThinking(true);
+      setTab('hangout');
+
+      try {
+        const res = await fetch('/api/chat', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            message: clean,
+            reactionHint,
+            context: buildPayloadContext(),
+          }),
+        });
+
+        const data = (await res.json()) as {
+          error?: string;
+          reply?: string;
+          expression?: Expression;
+          speechStyle?: string;
+          sfx?: SfxType;
+          didDisagree?: boolean;
+          didObviousLie?: boolean;
+          memoryNote?: string;
+          moodLabel?: string;
+          activityDetected?: string;
+        };
+
+        if (res.status === 401) {
+          handleSignOut();
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Smiley blinked! Try again.');
+        }
+
+        const expr: Expression = data.expression || 'happy';
+        const replyText = data.reply || 'Boing! Say that again, buddy!';
+
+        const bloopMsg: ChatMessage = {
+          id: makeId(),
+          role: 'bloop',
+          text: replyText,
+          timestamp: formatTimeShort(),
+          expression: expr,
+          sfx: data.sfx,
+          speechStyle: data.speechStyle,
+          didDisagree: data.didDisagree,
+          didObviousLie: data.didObviousLie,
+          source: 'chat',
+        };
+
+        setState((prev) => {
+          const nextFacts =
+            data.memoryNote && !prev.memoryFacts.includes(data.memoryNote)
+              ? [...prev.memoryFacts, data.memoryNote]
+              : prev.memoryFacts;
+          const nextActivities =
+            data.activityDetected &&
+            !prev.activities.some(
+              (a) => a.title.toLowerCase() === data.activityDetected!.toLowerCase(),
+            )
+              ? [
+                  ...prev.activities,
+                  {
+                    id: makeId(),
+                    title: data.activityDetected,
+                    timestamp: formatDateTime(),
+                  },
+                ]
+              : prev.activities;
+
+          return {
+            ...prev,
+            messages: [...prev.messages, bloopMsg],
+            memoryFacts: nextFacts,
+            activities: nextActivities,
+            currentExpression: expr,
+            currentMood: data.moodLabel || prev.currentMood,
+            currentActivity: data.activityDetected || prev.currentActivity,
+          };
+        });
+
+        setIsThinking(false);
+        await speakReply(replyText, expr, data.speechStyle, data.sfx);
+        if (handsFreeRef.current && !document.hidden && !isListeningRef.current) {
+          clearRestartMicTimer();
+          restartMicTimerRef.current = window.setTimeout(() => {
+            if (handsFreeRef.current && !document.hidden && !isThinkingRef.current && !isListeningRef.current) {
+              startListeningRef.current();
+            }
+          }, 380);
+        }
+      } catch (err) {
+        setIsThinking(false);
+        showTransientNotice(err instanceof Error ? err.message : 'Oops! Try again.');
+        if (handsFreeRef.current && !document.hidden) {
+          clearRestartMicTimer();
+          restartMicTimerRef.current = window.setTimeout(() => {
+            if (handsFreeRef.current && !document.hidden && !isListeningRef.current) {
+              startListeningRef.current();
+            }
+          }, 1200);
+        }
+      }
+    },
+    [authHeaders, buildPayloadContext, clearRestartMicTimer, handleSignOut, showTransientNotice, speakReply],
+  );
+
+  // Fast vision analysis (supports silent smart movie auto-react!)
+  const analyzeImageBase64 = useCallback(
+    async (
+      fullDataUrl: string,
+      thumbDataUrl: string,
+      source: 'screen' | 'camera' | 'upload',
+      userNote?: string,
+      options?: {autoReact?: boolean},
+    ) => {
+      const autoReact = Boolean(options?.autoReact);
+      if (isAnalyzingScreenRef.current || !tokenRef.current) return;
+      if (autoReact && (isSpeakingRef.current || isThinkingRef.current)) return;
+      if (!autoReact) unlockAudioForIOS();
+      isAnalyzingScreenRef.current = true;
+      setIsAnalyzingScreen(true);
+      if (!autoReact) setScreenError(null);
+
+      try {
+        const mimeMatch = fullDataUrl.match(/^data:(image\/[a-zA-Z+]+);base64,/);
+        const mimeType = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+
+        const res = await fetch('/api/screen/analyze', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            imageBase64: fullDataUrl,
+            mimeType,
+            source,
+            userNote,
+            autoReact,
+            context: buildPayloadContext(),
+          }),
+        });
+
+        const data = (await res.json()) as {
+          error?: string;
+          skipped?: boolean;
+          reply?: string;
+          observation?: string;
+          expression?: Expression;
+          speechStyle?: string;
+          sfx?: SfxType;
+          moodLabel?: string;
+          detectedActivity?: string;
+        };
+
+        if (res.status === 401) {
+          handleSignOut();
+          return;
+        }
+        if (autoReact && (!res.ok || data.skipped)) {
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not see that screen clearly.');
+        }
+
+        const expr: Expression = data.expression || 'happy';
+        const reply = data.reply || 'WOAH, look at that!';
+        const summary = data.observation || 'Looked at a screen together.';
+
+        const obs: ScreenObservation = {
+          id: makeId(),
+          timestamp: formatDateTime(),
+          isoTime: new Date().toISOString(),
+          source,
+          summary,
+          reaction: reply,
+          expression: expr,
+          thumbnail: thumbDataUrl || undefined,
+        };
+
+        const bloopMsg: ChatMessage = {
+          id: makeId(),
+          role: 'bloop',
+          text: reply,
+          timestamp: formatTimeShort(),
+          expression: expr,
+          sfx: data.sfx,
+          speechStyle: data.speechStyle,
+          imagePreview: thumbDataUrl || undefined,
+          source,
+        };
+
+        if (autoReact) {
+          lastAutoReactAtRef.current = Date.now();
+        }
+
+        setState((prev) => ({
+          ...prev,
+          observations: [...prev.observations, obs],
+          messages: [...prev.messages, bloopMsg],
+          currentExpression: expr,
+          currentMood: data.moodLabel || prev.currentMood,
+          currentActivity: data.detectedActivity || prev.currentActivity,
+        }));
+
+        await speakReply(reply, expr, data.speechStyle, data.sfx);
+      } catch (err) {
+        if (!autoReact) {
+          setScreenError(err instanceof Error ? err.message : 'Screen look failed.');
+        }
+      } finally {
+        isAnalyzingScreenRef.current = false;
+        setIsAnalyzingScreen(false);
+      }
+    },
+    [authHeaders, buildPayloadContext, handleSignOut, speakReply],
+  );
+
+  const handleStartScreen = useCallback(async () => {
+    unlockAudioForIOS();
+    setScreenError(null);
+    setWasPausedByBackground(false);
+    if (!capabilities.supportsDisplayMedia) {
+      setScreenError(
+        'Live screen sharing is not available on this device. Use Upload Screenshot or Live Camera!',
+      );
+      return;
+    }
+
+    try {
+      stopMedia();
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: {frameRate: {ideal: 10, max: 15}},
+        audio: false,
+      });
+      streamRef.current = stream;
+      setMediaMode('screen');
+
+      const track = stream.getVideoTracks()[0];
+      if (track) {
+        track.onended = () => {
+          stopMedia();
+          showTransientNotice('Screen sharing stopped.');
+        };
+      }
+
+      if (previewVideoRef.current) {
+        previewVideoRef.current.srcObject = stream;
+        await previewVideoRef.current.play().catch(() => {});
+      }
+
+      window.setTimeout(() => {
+        if (previewVideoRef.current && streamRef.current) {
+          const snap = captureVideoFrame(previewVideoRef.current);
+          if (snap) {
+            analyzeImageBase64(snap.full, snap.thumb, 'screen', 'I just shared my screen!');
+          }
+        }
+      }, 700);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (/denied|cancel|abort/i.test(msg)) {
+        setScreenError('Screen sharing was cancelled.');
+      } else {
+        setScreenError('Could not share screen. Try Upload Screenshot or Live Camera!');
+      }
+    }
+  }, [analyzeImageBase64, capabilities.supportsDisplayMedia, showTransientNotice, stopMedia]);
+
+  const handleStartCamera = useCallback(async () => {
+    unlockAudioForIOS();
+    setScreenError(null);
+    setWasPausedByBackground(false);
+    try {
+      stopMedia();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {facingMode: 'environment'},
+        audio: false,
+      });
+      streamRef.current = stream;
+      setMediaMode('camera');
+
+      const track = stream.getVideoTracks()[0];
+      if (track) track.onended = () => stopMedia();
+      if (previewVideoRef.current) {
+        previewVideoRef.current.srcObject = stream;
+        await previewVideoRef.current.play().catch(() => {});
+      }
+    } catch {
+      setScreenError('Camera permission was turned off or unavailable.');
+    }
+  }, [stopMedia]);
+
+  const handleLookNow = useCallback(
+    (note?: string) => {
+      if (!previewVideoRef.current || mediaMode === 'none') return;
+      const snap = captureVideoFrame(previewVideoRef.current);
+      if (!snap) {
+        setScreenError('Almost ready—tap again in a second!');
+        return;
+      }
+      analyzeImageBase64(snap.full, snap.thumb, mediaMode, note);
+    },
+    [analyzeImageBase64, mediaMode],
+  );
+
+  useEffect(() => {
+    if (autoTimerRef.current !== null) {
+      clearInterval(autoTimerRef.current);
+      autoTimerRef.current = null;
+    }
+    if (mediaMode !== 'none' && autoIntervalSec > 0) {
+      autoTimerRef.current = window.setInterval(() => {
+        if (!document.hidden && previewVideoRef.current) {
+          const snap = captureVideoFrame(previewVideoRef.current);
+          if (snap) analyzeImageBase64(snap.full, snap.thumb, mediaMode);
+        }
+      }, autoIntervalSec * 1000);
+    }
+    return () => {
+      if (autoTimerRef.current !== null) {
+        clearInterval(autoTimerRef.current);
+        autoTimerRef.current = null;
+      }
+    };
+  }, [autoIntervalSec, analyzeImageBase64, mediaMode]);
+
+  // Smart Movie Auto-React: watches tiny frame diffs every 2.5s and yells "WOAH!" on big moments automatically
+  useEffect(() => {
+    if (mediaMode === 'none' || !movieMode) {
+      prevTinyFrameRef.current = null;
+      return;
+    }
+
+    const threshold = movieSensitivity === 'hype' ? 14 : movieSensitivity === 'chill' ? 32 : 22;
+    const cooldownMs = movieSensitivity === 'hype' ? 7500 : movieSensitivity === 'chill' ? 22000 : 12000;
+
+    const timer = window.setInterval(() => {
+      const video = previewVideoRef.current;
+      if (!video || !video.videoWidth || !video.videoHeight || document.hidden) return;
+      if (isAnalyzingScreenRef.current || isSpeakingRef.current || isThinkingRef.current) return;
+
+      if (!tinyCanvasRef.current) {
+        const c = document.createElement('canvas');
+        c.width = 32;
+        c.height = 18;
+        tinyCanvasRef.current = c;
+      }
+      const c = tinyCanvasRef.current;
+      const ctx = c.getContext('2d', {willReadFrequently: true});
+      if (!ctx) return;
+
+      ctx.drawImage(video, 0, 0, 32, 18);
+      const pixels = ctx.getImageData(0, 0, 32, 18).data;
+      const luma = new Uint8Array(32 * 18);
+      let avgBrightness = 0;
+      for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+        const y = Math.round(pixels[p] * 0.299 + pixels[p + 1] * 0.587 + pixels[p + 2] * 0.114);
+        luma[i] = y;
+        avgBrightness += y;
+      }
+      avgBrightness /= luma.length;
+
+      const prev = prevTinyFrameRef.current;
+      prevTinyFrameRef.current = luma;
+      if (!prev || avgBrightness < 8) return; // skip first frame or pitch-black transitions
+
+      let diffSum = 0;
+      for (let i = 0; i < luma.length; i++) {
+        diffSum += Math.abs(luma[i] - prev[i]);
+      }
+      const meanDiff = diffSum / luma.length;
+
+      if (meanDiff >= threshold && Date.now() - lastAutoReactAtRef.current >= cooldownMs) {
+        const snap = captureVideoFrame(video, 720);
+        if (snap) {
+          analyzeImageBase64(snap.full, snap.thumb, mediaMode, undefined, {autoReact: true});
+        }
+      }
+    }, 2500);
+
+    return () => clearInterval(timer);
+  }, [analyzeImageBase64, mediaMode, movieMode, movieSensitivity]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) {
+        // Keep handsFreeOn flag alive; only stop mic immediately when NOT in always-on voice mode
+        if (!handsFreeRef.current && recognitionRef.current) {
+          try {
+            recognitionRef.current.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        if (mediaMode !== 'none' && capabilities.isIOS) {
+          stopMedia();
+          setWasPausedByBackground(true);
+        } else if (autoTimerRef.current !== null) {
+          clearInterval(autoTimerRef.current);
+          autoTimerRef.current = null;
+        }
+      } else if (handsFreeRef.current) {
+        // Automatically re-acquire Wake Lock and resume listening when user returns
+        acquireWakeLock();
+        if (!isSpeakingRef.current && !isThinkingRef.current && !isListeningRef.current) {
+          clearRestartMicTimer();
+          restartMicTimerRef.current = window.setTimeout(() => {
+            if (handsFreeRef.current && !document.hidden && !isSpeakingRef.current && !isListeningRef.current) {
+              startListeningRef.current();
+            }
+          }, 450);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [acquireWakeLock, capabilities.isIOS, clearRestartMicTimer, mediaMode, stopMedia]);
+
+  const handleUploadImage = useCallback(
+    async (file: File, note?: string) => {
+      const reader = new FileReader();
+      reader.onload = async () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!dataUrl) return;
+        const thumb = await createThumbnailFromImage(dataUrl, 260);
+        await analyzeImageBase64(dataUrl, thumb, 'upload', note);
+        setTab('hangout');
+      };
+      reader.readAsDataURL(file);
+    },
+    [analyzeImageBase64],
+  );
+
+  const startRecorderFallback = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, {mimeType})
+        : new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        setIsListening(false);
+        const blob = new Blob(recordedChunksRef.current, {
+          type: recorder.mimeType || 'audio/webm',
+        });
+        if (blob.size < 400) return;
+
+        setIsTranscribing(true);
+        try {
+          const reader = new FileReader();
+          reader.onloadend = async () => {
+            try {
+              const base64 = typeof reader.result === 'string' ? reader.result : '';
+              const res = await fetch('/api/transcribe', {
+                method: 'POST',
+                headers: authHeaders(),
+                body: JSON.stringify({audioBase64: base64, mimeType: blob.type || 'audio/webm'}),
+              });
+              const data = (await res.json()) as {text?: string; error?: string};
+              if (!res.ok) throw new Error(data.error || 'Could not hear that.');
+              if (data.text?.trim()) {
+                await handleSendText(data.text.trim(), 'voice');
+              } else {
+                showTransientNotice("Didn't hear any words—try speaking closer!");
+              }
+            } catch (err) {
+              showTransientNotice(err instanceof Error ? err.message : 'Mic hiccup.');
+            } finally {
+              setIsTranscribing(false);
+            }
+          };
+          reader.readAsDataURL(blob);
+        } catch {
+          setIsTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setIsListening(true);
+      setLiveTranscript('Listening...');
+    } catch {
+      showTransientNotice('Please allow the microphone to talk!');
+    }
+  }, [authHeaders, handleSendText, showTransientNotice]);
+
+  const startListeningInternal = useCallback(() => {
+    if (isListeningRef.current || recognitionRef.current) return;
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') return;
+
+    const w = window as unknown as {
+      SpeechRecognition?: new () => SpeechRecognitionInstance;
+      webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+    };
+    const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
+
+    if (Rec && !capabilities.isStandalone) {
+      try {
+        const rec = new Rec();
+        rec.lang = 'en-US';
+        rec.continuous = false;
+        rec.interimResults = true;
+        transcriptRef.current = '';
+        setLiveTranscript('');
+
+        rec.onresult = (e) => {
+          let full = '';
+          for (let i = 0; i < e.results.length; i++) {
+            full += e.results[i][0].transcript;
+          }
+          transcriptRef.current = full.trim();
+          setLiveTranscript(transcriptRef.current);
+        };
+        rec.onerror = (e: {error?: string}) => {
+          recognitionRef.current = null;
+          setIsListening(false);
+          const errCode = e?.error || '';
+          if (handsFreeRef.current && (errCode === 'no-speech' || errCode === 'aborted' || errCode === 'network')) {
+            if (!document.hidden && !isSpeakingRef.current && !isThinkingRef.current) {
+              clearRestartMicTimer();
+              restartMicTimerRef.current = window.setTimeout(() => {
+                if (handsFreeRef.current && !document.hidden && !isSpeakingRef.current && !isListeningRef.current) {
+                  startListeningRef.current();
+                }
+              }, errCode === 'network' ? 1500 : 450);
+            }
+            return;
+          }
+          if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+            handsFreeRef.current = false;
+            setHandsFreeOn(false);
+            releaseWakeLock();
+            showTransientNotice('Please allow microphone permission to keep voice mode on.');
+            return;
+          }
+          if (capabilities.supportsGetUserMedia && capabilities.supportsMediaRecorder) {
+            startRecorderFallback();
+          }
+        };
+        rec.onend = () => {
+          setIsListening(false);
+          recognitionRef.current = null;
+          const said = transcriptRef.current.trim();
+          transcriptRef.current = '';
+          setLiveTranscript('');
+          if (said) {
+            handleSendText(said, 'voice');
+          } else if (handsFreeRef.current && !document.hidden && !isSpeakingRef.current && !isThinkingRef.current) {
+            // Keep listening forever in always-on voice mode until manually turned off
+            clearRestartMicTimer();
+            restartMicTimerRef.current = window.setTimeout(() => {
+              if (handsFreeRef.current && !document.hidden && !isSpeakingRef.current && !isListeningRef.current) {
+                startListeningRef.current();
+              }
+            }, 400);
+          }
+        };
+
+        recognitionRef.current = rec;
+        rec.start();
+        setIsListening(true);
+        return;
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (capabilities.supportsGetUserMedia && capabilities.supportsMediaRecorder) {
+      startRecorderFallback();
+    } else if (!handsFreeRef.current) {
+      showTransientNotice('Microphone is not supported on this browser.');
+    }
+  }, [
+    capabilities.isStandalone,
+    capabilities.supportsGetUserMedia,
+    capabilities.supportsMediaRecorder,
+    clearRestartMicTimer,
+    handleSendText,
+    releaseWakeLock,
+    showTransientNotice,
+    startRecorderFallback,
+  ]);
+
+  startListeningRef.current = startListeningInternal;
+
+  const handleToggleListen = useCallback(() => {
+    unlockAudioForIOS();
+    clearRestartMicTimer();
+    stopAllSpeech(setAudioLevel);
+    setIsSpeaking(false);
+
+    if (isListening) {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setIsListening(false);
+      return;
+    }
+
+    startListeningInternal();
+  }, [clearRestartMicTimer, isListening, startListeningInternal]);
+
+  const handleToggleHandsFree = useCallback(() => {
+    unlockAudioForIOS();
+    if (handsFreeRef.current) {
+      handsFreeRef.current = false;
+      setHandsFreeOn(false);
+      clearRestartMicTimer();
+      releaseWakeLock();
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+        recognitionRef.current = null;
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+      setIsListening(false);
+      showTransientNotice('Always-on voice mode turned off.');
+      return;
+    }
+
+    handsFreeRef.current = true;
+    setHandsFreeOn(true);
+    acquireWakeLock();
+    showTransientNotice('Always-on voice mode ON! It will stay on until you tap Turn Off.');
+    if (!isListeningRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+      startListeningInternal();
+    }
+  }, [acquireWakeLock, clearRestartMicTimer, releaseWakeLock, showTransientNotice, startListeningInternal]);
+
+  const handlePoke = useCallback(() => {
+    unlockAudioForIOS();
+    const r = POKE_REACTIONS[pokeIdxRef.current % POKE_REACTIONS.length];
+    pokeIdxRef.current += 1;
+
+    setState((prev) => ({
+      ...prev,
+      currentExpression: r.expression,
+      currentMood: r.mood,
+      messages: [
+        ...prev.messages,
+        {
+          id: makeId(),
+          role: 'bloop',
+          text: r.text,
+          timestamp: formatTimeShort(),
+          expression: r.expression,
+          sfx: r.sfx,
+          source: 'chat',
+        },
+      ],
+    }));
+    if (stateRef.current.voiceSettings.sfxEnabled) {
+      playCartoonSfx(r.sfx);
+    }
+  }, []);
+
+  const handleUpdateVoice = useCallback((patch: Partial<VoiceSettings>) => {
+    if (patch.autoSpeak === false) {
+      stopAllSpeech(setAudioLevel);
+      setIsSpeaking(false);
+    }
+    setState((prev) => {
+      const next = {
+        ...prev,
+        voiceSettings: {...prev.voiceSettings, ...patch},
+      };
+      stateRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleAddActivity = useCallback(
+    (title: string, note: string) => {
+      setState((prev) => ({
+        ...prev,
+        currentActivity: title,
+        activities: [
+          ...prev.activities,
+          {id: makeId(), title, note: note || undefined, timestamp: formatDateTime()},
+        ],
+        personalityTraits: !prev.personalityTraits.some((t) =>
+          t.toLowerCase().includes(title.toLowerCase()),
+        )
+          ? [...prev.personalityTraits, `Remembers doing: ${title}`]
+          : prev.personalityTraits,
+      }));
+      showTransientNotice(`Saved "${title}"!`);
+    },
+    [showTransientNotice],
+  );
+
+  const handleClearMemory = useCallback(async () => {
+    if (!tokenRef.current) return;
+    stopAllSpeech(setAudioLevel);
+    setIsSpeaking(false);
+    try {
+      const res = await fetch('/api/memory/reset', {
+        method: 'POST',
+        headers: {Authorization: `Bearer ${tokenRef.current}`},
+      });
+      const data = (await res.json()) as {memory?: CompanionState};
+      if (data.memory) {
+        skipNextSaveRef.current = true;
+        setState(data.memory);
+        showTransientNotice('Fresh start!');
+      }
+    } catch {
+      showTransientNotice('Could not reset memory right now.');
+    }
+  }, [showTransientNotice]);
+
+  const handleAskAboutScreens = useCallback(() => {
+    handleSendText(
+      'What happened during our previous screen-sharing session? Tell me what you actually saw!',
+      'chat',
+    );
+  }, [handleSendText]);
+
+  const latestSmileyLine = useMemo(() => {
+    for (let i = state.messages.length - 1; i >= 0; i--) {
+      if (state.messages[i].role === 'bloop') return state.messages[i].text;
+    }
+    return "Hey! I'm Smiley Buddy!";
+  }, [state.messages]);
+
+  const {
+    canvasRef: pipCanvasRef,
+    videoRef: pipVideoRef,
+    isPipActive,
+    pipError,
+    togglePip,
+  } = useSmileyPip({
+    expression: state.currentExpression,
+    moodLabel: state.currentMood,
+    isSpeaking,
+    isThinking,
+    isListening,
+    latestLine: latestSmileyLine,
+  });
+
+  useEffect(() => {
+    if (pipError) showTransientNotice(pipError);
+  }, [pipError, showTransientNotice]);
+
+  // Show kid-friendly Sign In / Sign Up screen when not signed in
+  if (!authToken || !user) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  }
+
+  const navItems: Array<{id: AppTab; label: string; icon: typeof MessageCircle}> = [
+    {id: 'hangout', label: 'Talk', icon: MessageCircle},
+    {id: 'screen', label: 'Show', icon: MonitorUp},
+    {id: 'memory', label: 'Memory', icon: Brain},
+    {id: 'device', label: 'Account', icon: User},
+  ];
+
+  return (
+    <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
+      <SmileyBackdrop />
+      {/* Offscreen Picture-in-Picture canvas & video kept mounted across tab switches for iOS/desktop mini window */}
+      <canvas ref={pipCanvasRef} width={480} height={480} className="fixed -left-[9999px] top-0 w-px h-px pointer-events-none" aria-hidden="true" />
+      <video
+        ref={pipVideoRef}
+        muted
+        playsInline
+        autoPlay
+        className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
+        aria-hidden="true"
+      />
+      {/* Clean 3-zone Top Bar */}
+      <header className="sticky top-0 z-30 bg-[#DCF0FB]/80 backdrop-blur-md border-b border-[#B7D9EE]/80 pt-safe">
+        <div className="max-w-7xl mx-auto h-14 sm:h-16 px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
+          <a
+            href="#top"
+            onClick={(e) => {
+              e.preventDefault();
+              setTab('hangout');
+            }}
+            className="inline-flex items-center gap-2.5 font-display text-lg sm:text-xl font-extrabold tracking-tight text-[#0D2532] whitespace-nowrap shrink-0"
+          >
+            <img
+              src="/pwa-192x192.png"
+              alt="Smiley Buddy icon"
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover shadow-sm border border-white/80"
+            />
+            <span>Smiley Buddy</span>
+          </a>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm font-bold">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+                  tab === item.id
+                    ? 'border-[#0092AD] text-[#0D2532]'
+                    : 'border-transparent text-[#557484] hover:text-[#0D2532]'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={togglePip}
+              aria-label={isPipActive ? 'Close floating mini window' : 'Pop out floating mini window'}
+              className={`inline-flex items-center gap-1.5 min-h-[38px] sm:min-h-[40px] px-3 rounded-xl border-2 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                isPipActive
+                  ? 'bg-[#E6F8F0] border-[#118C5F] text-[#0D6B48]'
+                  : 'bg-white border-[#CFE0EA] text-[#0D2532] hover:border-[#0092AD]'
+              }`}
+            >
+              <PictureInPicture2 className={`w-4 h-4 ${isPipActive ? 'text-[#118C5F]' : 'text-[#0092AD]'}`} />
+              <span>{isPipActive ? 'Floating' : 'Float'}</span>
+            </button>
+            <PWAInstallButton compact />
+            <button
+              type="button"
+              onClick={() => handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})}
+              className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-white border-2 border-[#CFE0EA] text-xs font-bold text-[#0D2532] hover:border-[#0092AD] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {state.voiceSettings.autoSpeak ? (
+                <>
+                  <Volume2 className="w-4 h-4 text-[#0092AD]" />
+                  <span>Voice On</span>
+                </>
+              ) : (
+                <>
+                  <VolumeX className="w-4 h-4 text-[#688695]" />
+                  <span>Muted</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-24 md:pb-8 flex flex-col">
+        {notice && (
+          <div className="mb-4 px-4 py-3 rounded-2xl bg-white/90 border border-[#B5DCEF] text-sm font-semibold text-[#005F73] shadow-sm">
+            {notice}
+          </div>
+        )}
+
+        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
+          {/* Smiley center stage */}
+          <section
+            className={`lg:col-span-6 xl:col-span-7 flex flex-col items-center justify-center lg:sticky lg:top-24 ${
+              tab !== 'hangout' ? 'hidden lg:flex' : 'flex'
+            }`}
+          >
+            <SmileyStage
+              expression={state.currentExpression}
+              moodLabel={state.currentMood}
+              currentActivity={state.currentActivity}
+              isSpeaking={isSpeaking}
+              isThinking={isThinking}
+              isListening={isListening}
+              audioLevel={audioLevel}
+              latestLine={latestSmileyLine}
+              activeMediaMode={mediaMode}
+              activePreviewStream={streamRef.current}
+              onPoke={handlePoke}
+              onStopSpeaking={() => {
+                stopAllSpeech(setAudioLevel);
+                setIsSpeaking(false);
+              }}
+              onOpenScreen={() => setTab('screen')}
+              isPipActive={isPipActive}
+              onTogglePip={togglePip}
+            />
+
+            {tab === 'hangout' && (
+              <div className="mt-5 w-full max-w-xl hidden lg:block">
+                <VoiceControls
+                  disabled={isThinking}
+                  isListening={isListening}
+                  isTranscribing={isTranscribing}
+                  autoSpeak={state.voiceSettings.autoSpeak}
+                  handsFreeOn={handsFreeOn}
+                  liveTranscript={liveTranscript}
+                  capabilities={capabilities}
+                  onSendText={handleSendText}
+                  onToggleListen={handleToggleListen}
+                  onToggleHandsFree={handleToggleHandsFree}
+                  onToggleAutoSpeak={() =>
+                    handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})
+                  }
+                />
+              </div>
+            )}
+          </section>
+
+          {/* Right companion panel */}
+          <section className="lg:col-span-6 xl:col-span-5 w-full">
+            {tab === 'hangout' && (
+              <div className="flex flex-col">
+                <div className="lg:hidden mb-6">
+                  <VoiceControls
+                    disabled={isThinking}
+                    isListening={isListening}
+                    isTranscribing={isTranscribing}
+                    autoSpeak={state.voiceSettings.autoSpeak}
+                    handsFreeOn={handsFreeOn}
+                    liveTranscript={liveTranscript}
+                    capabilities={capabilities}
+                    onSendText={handleSendText}
+                    onToggleListen={handleToggleListen}
+                    onToggleHandsFree={handleToggleHandsFree}
+                    onToggleAutoSpeak={() =>
+                      handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})
+                    }
+                  />
+                </div>
+
+                <div className="lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto lg:pr-2 clean-scroll">
+                  <ChatFeed
+                    messages={state.messages}
+                    isThinking={isThinking}
+                    onReplay={(msg) =>
+                      speakReply(msg.text, msg.expression || 'happy', msg.speechStyle, msg.sfx, true)
+                    }
+                  />
+                </div>
+              </div>
+            )}
+
+            {tab === 'screen' && (
+              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+                <ScreenPanel
+                  capabilities={capabilities}
+                  mediaMode={mediaMode}
+                  previewVideoRef={previewVideoRef}
+                  isAnalyzing={isAnalyzingScreen}
+                  autoIntervalSec={autoIntervalSec}
+                  movieMode={movieMode}
+                  movieSensitivity={movieSensitivity}
+                  screenError={screenError}
+                  wasPausedByBackground={wasPausedByBackground}
+                  observations={state.observations}
+                  onStartScreen={handleStartScreen}
+                  onStartCamera={handleStartCamera}
+                  onStopMedia={stopMedia}
+                  onLookNow={handleLookNow}
+                  onUploadImage={handleUploadImage}
+                  onChangeInterval={setAutoIntervalSec}
+                  onToggleMovieMode={() => setMovieMode((v) => !v)}
+                  onChangeMovieSensitivity={setMovieSensitivity}
+                  onAskAboutHistory={handleAskAboutScreens}
+                />
+              </div>
+            )}
+
+            {tab === 'memory' && (
+              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+                <MemoryPanel
+                  state={state}
+                  onAddActivity={handleAddActivity}
+                  onAskAboutScreens={handleAskAboutScreens}
+                  onExport={() => exportMemoryJson(state)}
+                  onClearMemory={handleClearMemory}
+                />
+              </div>
+            )}
+
+            {tab === 'device' && (
+              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+                <DeviceGuidePanel
+                  user={user}
+                  capabilities={capabilities}
+                  voiceSettings={state.voiceSettings}
+                  onUpdateVoice={handleUpdateVoice}
+                  onUpdateBirthYear={handleUpdateBirthYear}
+                  onSignOut={handleSignOut}
+                  onTestVoice={() =>
+                    speakReply(
+                      user.age <= 6
+                        ? `Hiii ${user.username}! Yay, my silly voice works!`
+                        : `Yo ${user.username}! Chief of Vibes reporting in—wanna hang out or start some goofy chaos?`,
+                      'excited',
+                      user.age <= 6
+                        ? 'Super sweet gentle happy buddy voice'
+                        : 'Fresh bright cheeky upbeat Smiley buddy voice',
+                      'boing',
+                      true,
+                    )
+                  }
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      </main>
+
+      {/* Big friendly mobile bottom tab bar */}
+      <nav
+        aria-label="Primary navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#DCE8F0] pb-safe"
+      >
+        <div className="grid grid-cols-4 h-16">
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const active = tab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setTab(item.id)}
+                className={`flex flex-col items-center justify-center gap-1 min-h-[48px] text-xs font-bold transition-colors cursor-pointer ${
+                  active ? 'text-[#00859E]' : 'text-[#5C7A89]'
+                }`}
+              >
+                <Icon className={`w-5 h-5 ${active ? 'stroke-[2.5]' : 'stroke-[2]'}`} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {!isOnline && (
+        <div className="fixed bottom-20 md:bottom-5 left-4 z-50 inline-flex items-center gap-2 rounded-xl bg-[#B4690E] px-3.5 py-2 text-xs font-semibold text-white shadow-lg">
+          <WifiOff className="w-3.5 h-3.5" />
+          <span>Offline right now</span>
+        </div>
+      )}
+    </div>
+  );
+}

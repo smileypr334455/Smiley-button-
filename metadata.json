@@ -1,0 +1,6 @@
+{
+  "name": "Bloop — Blue Smiley Companion",
+  "description": "A playful, free AI companion with real personality, goofy cartoon voice, screen sharing memory, and iPad/iPhone PWA support.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
