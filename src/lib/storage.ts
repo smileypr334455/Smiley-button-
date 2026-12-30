@@ -45,10 +45,10 @@ export const DEFAULT_STATE: CompanionState = {
   currentActivity: 'Hanging out',
   voiceSettings: {
     autoSpeak: true,
-    voiceMode: 'buddy',
+    voiceMode: 'ai',
     sfxEnabled: true,
-    browserPitch: 1.15,
-    browserRate: 1.04,
+    browserPitch: 1.08,
+    browserRate: 1.02,
   },
 };
 

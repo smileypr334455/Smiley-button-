@@ -113,9 +113,9 @@ export function DeviceGuidePanel({
         <div className="grid grid-cols-2 gap-1.5 p-1.5 rounded-xl bg-[#E7F0F5]">
           {(
             [
-              {id: 'buddy', label: 'Buddy (Consistent)'},
-              {id: 'cartoon', label: 'Cartoon (Consistent)'},
-              {id: 'ai', label: 'AI Voice (Limited)'},
+              {id: 'ai', label: 'Original (Smooth)'},
+              {id: 'buddy', label: 'Buddy (Unlimited)'},
+              {id: 'cartoon', label: 'Cartoon (Unlimited)'},
               {id: 'browser', label: 'Browser (Offline)'},
             ] as const
           ).map((opt) => (
@@ -136,10 +136,10 @@ export function DeviceGuidePanel({
 
         <p className="text-xs text-[#4C6D7D] leading-relaxed">
           {voiceSettings.voiceMode === 'ai'
-            ? 'Google limits the free AI voice to a few lines per day—once full, it switches to Buddy automatically. Pick Buddy or Cartoon for a voice that never changes.'
+            ? 'Uses Smiley’s smooth original voice (requires free GEMINI_API_KEY on Render) and drops gently to smooth Buddy if the daily free limit fills up.'
             : voiceSettings.voiceMode === 'browser'
               ? 'Uses your device’s built-in offline voice.'
-              : 'Uses the same crisp, lively voice on every reply with no daily limit or sudden voice switching.'}
+              : 'Uses the same smooth natural voice on every reply with no daily limit.'}
         </p>
 
         <div className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#0D2532]">

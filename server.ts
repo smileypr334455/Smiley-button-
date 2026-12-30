@@ -196,10 +196,10 @@ function defaultMemoryForAge(age: number): StoredMemory {
     currentActivity: 'Hanging out',
     voiceSettings: {
       autoSpeak: true,
-      voiceMode: 'buddy',
+      voiceMode: 'ai',
       sfxEnabled: true,
-      browserPitch: 1.15,
-      browserRate: 1.04,
+      browserPitch: 1.08,
+      browserRate: 1.02,
     },
   };
 }
@@ -691,7 +691,7 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
         incoming.voiceSettings?.voiceMode === 'buddy' ||
         incoming.voiceSettings?.voiceMode === 'ai'
           ? incoming.voiceSettings.voiceMode
-          : 'buddy',
+          : 'ai',
       sfxEnabled: incoming.voiceSettings?.sfxEnabled !== false,
       browserPitch: Math.min(1.5, Math.max(0.8, Number(incoming.voiceSettings?.browserPitch) || 1.1)),
       browserRate: Math.min(1.4, Math.max(0.8, Number(incoming.voiceSettings?.browserRate) || 1.04)),
@@ -1099,26 +1099,26 @@ async function synthesizeFreeNeuralTtsOnce(
   expression: string | undefined,
   voiceKind: 'cartoon' | 'buddy',
 ): Promise<{audioBase64: string; mimeType: string}> {
-  // Lively, expressive, unlimited neural voices with gentle prosody (NO harsh distortion or stiffness!)
-  const voice = voiceKind === 'cartoon' ? 'en-US-AnaNeural' : 'en-US-RogerNeural';
-  let pitch = '+1Hz';
-  let rate = '+3%';
+  // Smooth, natural, unlimited neural voices with minimal pitch shift (NO weird warble or stiffness!)
+  const voice = voiceKind === 'cartoon' ? 'en-US-AnaNeural' : 'en-US-BrianNeural';
+  let pitch = '+0Hz';
+  let rate = '+1%';
 
   if (expression === 'excited') {
-    pitch = '+4Hz';
-    rate = '+6%';
+    pitch = '+2Hz';
+    rate = '+4%';
   } else if (expression === 'shocked') {
-    pitch = '+5Hz';
-    rate = '+7%';
-  } else if (expression === 'sad') {
-    pitch = '-3Hz';
-    rate = '-6%';
-  } else if (expression === 'sigh') {
-    pitch = '-2Hz';
-    rate = '-3%';
-  } else if (expression === 'mad') {
-    pitch = '+1Hz';
+    pitch = '+2Hz';
     rate = '+5%';
+  } else if (expression === 'sad') {
+    pitch = '-2Hz';
+    rate = '-4%';
+  } else if (expression === 'sigh') {
+    pitch = '-1Hz';
+    rate = '-2%';
+  } else if (expression === 'mad') {
+    pitch = '+0Hz';
+    rate = '+4%';
   }
 
   const tts = new MsEdgeTTS();
@@ -1196,7 +1196,7 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
     }
 
     const mode: 'ai' | 'cartoon' | 'buddy' =
-      voiceMode === 'ai' || voiceMode === 'cartoon' || voiceMode === 'buddy' ? voiceMode : 'buddy';
+      voiceMode === 'ai' || voiceMode === 'cartoon' || voiceMode === 'buddy' ? voiceMode : 'ai';
 
     const age = computeAge(req.user!.birthYear);
     const exprKey = expression || 'happy';
@@ -1289,7 +1289,9 @@ app.post('/api/transcribe', requireAuth, aiRateLimit, async (req: AuthedRequest,
     const safeMime = SAFE_AUDIO_MIME.has(baseMime) ? baseMime : 'audio/webm';
 
     if (!process.env.GEMINI_API_KEY) {
-      res.status(503).json({error: 'API key missing.'});
+      res.status(503).json({
+        error: 'Mic backup needs your free GEMINI_API_KEY added in Render Environment settings.',
+      });
       return;
     }
 

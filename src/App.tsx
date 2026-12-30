@@ -953,7 +953,7 @@ export default function App() {
     };
     const Rec = w.SpeechRecognition || w.webkitSpeechRecognition;
 
-    if (Rec && !capabilities.isStandalone) {
+    if (Rec) {
       try {
         const rec = new Rec();
         rec.lang = 'en-US';
