@@ -245,8 +245,8 @@ export const DAILY_OBSESSIONS: DailyObsession[] = [
   {
     id: 'tiny-hats',
     title: 'Tiny Hats for Everything',
-    promptHint: 'Today you believe everyday objects like toasters and goldfish look way cooler in tiny hats.',
-    greetingLine: 'Important update: I decided even waffles need tiny hats today.',
+    promptHint: 'Today you believe everyday pets and gadgets look way cooler in tiny hats.',
+    greetingLine: 'Important update: I decided even backpacks deserve tiny hats today.',
   },
   {
     id: 'waffle-olympics',
@@ -325,9 +325,9 @@ export const SECRET_JOKES: JokeCard[] = [
   },
   {
     id: 'joke-toaster',
-    title: 'Breakfast Hero',
-    setup: 'Why did the toast look so excited this morning?',
-    punchline: 'It finally got a jam-packed schedule!',
+    title: 'Moon Bounce',
+    setup: 'Why did the astronaut break up with gravity?',
+    punchline: 'Because he just needed a little space!',
   },
 ];
 

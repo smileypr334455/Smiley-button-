@@ -20,6 +20,7 @@ import {
   getTodayDateKey,
   sanitizeBuddyName,
 } from '../lib/catalog';
+import {HatIconSvg} from './HatIconSvg';
 
 interface ShopPanelProps {
   state: CompanionState;
@@ -236,9 +237,9 @@ export function ShopPanel({
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-2xl" aria-hidden="true">
-                      {hat.emoji}
-                    </span>
+                    <div className="w-12 h-12 rounded-xl bg-white border border-[#DCE8F0] flex items-center justify-center shrink-0">
+                      <HatIconSvg hatId={hat.id} className="w-10 h-10" />
+                    </div>
                     {!owned && (
                       <span className="inline-flex items-center gap-1 text-xs font-extrabold text-[#8A6200] bg-[#FFF4CC] px-2 py-0.5 rounded-lg">
                         <Coins className="w-3 h-3" />

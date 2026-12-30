@@ -47,8 +47,9 @@ import {ChatFeed} from './components/ChatFeed';
 import {ScreenPanel, type MovieSensitivity} from './components/ScreenPanel';
 import {MemoryPanel} from './components/MemoryPanel';
 import {DeviceGuidePanel} from './components/DeviceGuidePanel';
-import {PlayroomPanel} from './components/PlayroomPanel';
+import {PlayroomPanel, type PlayroomHandle} from './components/PlayroomPanel';
 import {ShopPanel} from './components/ShopPanel';
+import {FloatingMiniBuddy} from './components/FloatingMiniBuddy';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {AuthScreen} from './components/AuthScreen';
 import {SmileyBackdrop} from './components/SmileyBackdrop';
@@ -179,9 +180,12 @@ export default function App() {
   const autoTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const skipNextSaveRef = useRef(false);
+  const tabRef = useRef<AppTab>('hangout');
+  const playroomHandleRef = useRef<PlayroomHandle | null>(null);
 
   stateRef.current = state;
   tokenRef.current = authToken;
+  tabRef.current = tab;
   handsFreeRef.current = handsFreeOn;
   isSpeakingRef.current = isSpeaking;
   isThinkingRef.current = isThinking;
@@ -493,7 +497,12 @@ export default function App() {
 
   // Fast chat turn (~0.6s reply!)
   const handleSendText = useCallback(
-    async (text: string, source: 'chat' | 'voice' = 'chat', reactionHint?: string) => {
+    async (
+      text: string,
+      source: 'chat' | 'voice' = 'chat',
+      reactionHint?: string,
+      optionalObsessionHint?: string,
+    ) => {
       const clean = text.trim();
       if (!clean || !tokenRef.current) return;
       unlockAudioForIOS();
@@ -511,19 +520,51 @@ export default function App() {
         messages: [...prev.messages, userMsg],
       }));
       setIsThinking(true);
-      setTab('hangout');
+      if (tabRef.current !== 'play') {
+        setTab('hangout');
+      }
+
+      let effectiveReactionHint = reactionHint;
+      if (tabRef.current === 'play' && playroomHandleRef.current) {
+        const lower = clean.toLowerCase();
+        const ph = playroomHandleRef.current;
+        if (/\b(come here|follow me|over here|come on|come over|with me)\b/i.test(lower)) {
+          ph.commandBuddy('follow');
+        } else if (/\b(stay here|wait here|hold on|stop following|stay)\b/i.test(lower)) {
+          ph.commandBuddy('stay');
+        } else if (/\b(take this|here take|have this|for you|pick (it |that |this )?up|grab (it |that |this |the ))\b/i.test(lower)) {
+          ph.commandBuddy('take');
+        } else if (/\bdrop (it|my|the|that|this)\b/i.test(lower)) {
+          ph.triggerDrop(true);
+        }
+        const wc = ph.getWorldContext();
+        const gameContextParts = [
+          `We are inside the 3D Open-World Nature Forest game together right now (stay in character talking about this game—do NOT ignore what we're doing in the forest!).`,
+          `Area: ${wc.zone}.`,
+          `Your mode: ${wc.buddyMode} (${wc.buddyDistanceMeters}m away from player).`,
+          `Player is holding: ${wc.playerHolding || 'nothing'}.`,
+          `You (${stateRef.current.buddyName || 'Smiley'}) are holding: ${wc.buddyHolding || 'nothing'}.`,
+          wc.nearbyItem ? `Item on the ground nearby: ${wc.nearbyItem}.` : '',
+          wc.nearbyAnimal ? `Animated animal nearby: ${wc.nearbyAnimal}.` : '',
+          wc.groundItemsNearby.length ? `Other items nearby: ${wc.groundItemsNearby.join(', ')}.` : '',
+          wc.recentEvent ? `Just happened: ${wc.recentEvent}.` : '',
+          reactionHint || '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        effectiveReactionHint = gameContextParts;
+      }
 
       try {
-        const obsession = getDailyObsession();
         const res = await fetch('/api/chat', {
           method: 'POST',
           credentials: 'include',
           headers: authHeaders(),
           body: JSON.stringify({
             message: clean,
-            reactionHint,
+            reactionHint: effectiveReactionHint,
             buddyName: stateRef.current.buddyName || 'Smiley',
-            dailyObsession: `${obsession.title} — ${obsession.promptHint}`,
+            ...(optionalObsessionHint ? {dailyObsession: optionalObsessionHint} : {}),
             context: buildPayloadContext(),
           }),
         });
@@ -1407,7 +1448,7 @@ export default function App() {
       setState((prev) => ({
         ...prev,
         currentExpression: expression,
-        currentActivity: 'Racing in 3D Playroom',
+        currentActivity: 'Exploring the 3D forest',
         messages: [
           ...prev.messages,
           {
@@ -1422,28 +1463,19 @@ export default function App() {
         ],
       }));
       if (stateRef.current.voiceSettings.autoSpeak && !isSpeakingRef.current) {
-        speakReply(text, expression, 'Excited playful game announcer buddy voice', sfx);
+        speakReply(text, expression, 'Excited friendly adventure buddy voice', sfx);
       }
     },
     [speakReply],
   );
 
-  const handlePlayroomFinish = useCallback(
-    (result: {
-      winner: 'player' | 'buddy' | 'tie';
-      playerScore: number;
-      buddyScore: number;
-      playerWaffles: number;
-      playerPickles: number;
-      coinsEarned: number;
-    }) => {
+  const handlePlayroomCoins = useCallback(
+    (amount: number, reason: string) => {
       setState((prev) => ({
         ...prev,
-        coins: prev.coins + result.coinsEarned,
-        highScoreWaffles: Math.max(prev.highScoreWaffles, result.playerWaffles),
-        highScoreWins: prev.highScoreWins + (result.winner === 'player' ? 1 : 0),
+        coins: prev.coins + amount,
       }));
-      showTransientNotice(`+${result.coinsEarned} coins earned from Waffle Race!`);
+      showTransientNotice(`+${amount} coins · ${reason}`);
     },
     [showTransientNotice],
   );
@@ -1459,7 +1491,9 @@ export default function App() {
     canvasRef: pipCanvasRef,
     videoRef: pipVideoRef,
     isPipActive,
+    isInAppFloat,
     pipError,
+    closeFloat,
     togglePip,
   } = useSmileyPip({
     expression: state.currentExpression,
@@ -1468,6 +1502,9 @@ export default function App() {
     isThinking,
     isListening,
     latestLine: latestSmileyLine,
+    buddyName: state.buddyName || 'Smiley',
+    buddyColor: state.buddyColor,
+    equippedHat: state.equippedHat,
   });
 
   useEffect(() => {
@@ -1511,12 +1548,12 @@ export default function App() {
   return (
     <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
       <SmileyBackdrop themeId={state.equippedTheme} />
-      {/* Keep PiP canvas & video rendered inside viewport (1px translucent) so iOS Safari never throttles captureStream */}
+      {/* Keep PiP canvas & video sized so iOS/iPadOS Safari actually decodes frames before entering PiP */}
       <canvas
         ref={pipCanvasRef}
         width={480}
         height={480}
-        className="fixed bottom-0 right-0 w-1 h-1 opacity-[0.01] pointer-events-none"
+        className="fixed bottom-0 right-0 w-16 h-16 opacity-[0.02] pointer-events-none"
         aria-hidden="true"
       />
       <video
@@ -1524,9 +1561,27 @@ export default function App() {
         muted
         playsInline
         autoPlay
-        className="fixed bottom-0 right-0 w-1 h-1 opacity-[0.01] pointer-events-none"
+        className="fixed bottom-0 right-0 w-16 h-16 opacity-[0.02] pointer-events-none"
         aria-hidden="true"
       />
+      {isInAppFloat && (
+        <FloatingMiniBuddy
+          buddyName={displayName}
+          buddyColor={state.buddyColor}
+          equippedHat={state.equippedHat}
+          expression={state.currentExpression}
+          moodLabel={state.currentMood}
+          isSpeaking={isSpeaking}
+          isListening={isListening}
+          latestLine={latestSmileyLine}
+          onPoke={handlePoke}
+          onStopSpeaking={() => {
+            stopAllSpeech(setAudioLevel);
+            setIsSpeaking(false);
+          }}
+          onClose={closeFloat}
+        />
+      )}
       {/* Clean 3-zone Top Bar */}
       <header className="sticky top-0 z-30 bg-[#DCF0FB]/80 backdrop-blur-md border-b border-[#B7D9EE]/80 pt-safe">
         <div className="max-w-7xl mx-auto h-14 sm:h-16 px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
@@ -1625,14 +1680,22 @@ export default function App() {
               themeId={state.equippedTheme}
               coins={state.coins}
               sfxEnabled={state.voiceSettings.sfxEnabled}
-              highScoreWaffles={state.highScoreWaffles}
-              highScoreWins={state.highScoreWins}
+              latestLine={latestSmileyLine}
+              isListening={isListening}
+              isTranscribing={isTranscribing}
+              isThinking={isThinking}
+              isSpeaking={isSpeaking}
+              onToggleListen={handleToggleListen}
               onToggleSfx={() =>
                 handleUpdateVoice({sfxEnabled: !state.voiceSettings.sfxEnabled})
               }
               onOpenShop={() => setTab('shop')}
+              onTalk={handleSendText}
               onReaction={handlePlayroomReaction}
-              onMatchFinish={handlePlayroomFinish}
+              onCoins={handlePlayroomCoins}
+              onHandleReady={(h) => {
+                playroomHandleRef.current = h;
+              }}
             />
           </div>
         ) : (
@@ -1732,9 +1795,15 @@ export default function App() {
                   onBuyOrEquipTheme={handleBuyOrEquipTheme}
                   onClaimDailyStreak={handleClaimDailyStreak}
                   onUnlockJoke={handleUnlockJoke}
-                  onChatAboutObsession={(title) =>
-                    handleSendText(`Tell me about today's obsession: ${title}!`, 'chat')
-                  }
+                  onChatAboutObsession={(title) => {
+                    const obs = getDailyObsession();
+                    handleSendText(
+                      `Let's talk about ${title}!`,
+                      'chat',
+                      undefined,
+                      `${obs.title} — ${obs.promptHint}`,
+                    );
+                  }}
                   onGoPlay={() => setTab('play')}
                 />
               </div>

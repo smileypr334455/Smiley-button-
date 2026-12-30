@@ -481,7 +481,10 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
 
   // Server voice chain: lively unlimited Buddy/Cartoon voice (retries once before ever using browser speech)
   try {
-    const headers: Record<string, string> = {'Content-Type': 'application/json'};
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'SmileyBuddy',
+    };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
     let data: {audioBase64?: string; mimeType?: string; provider?: string} | null = null;
@@ -492,6 +495,7 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
+          credentials: 'include',
           headers,
           body: JSON.stringify({
             text,

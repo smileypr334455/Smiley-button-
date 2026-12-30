@@ -89,6 +89,29 @@ export interface CompanionState {
   unlockedJokes: string[];
   highScoreWaffles: number;
   highScoreWins: number;
+  playerAvatar: 'boy' | 'girl';
+  roomItems: PlacedRoomItem[];
+}
+
+export type RoomFurnitureKind =
+  | 'bookshelf'
+  | 'shelf_large'
+  | 'shelf_small'
+  | 'couch'
+  | 'chair'
+  | 'table'
+  | 'rug'
+  | 'plant'
+  | 'lamp'
+  | 'nightstand'
+  | 'bed';
+
+export interface PlacedRoomItem {
+  id: string;
+  kind: RoomFurnitureKind;
+  x: number;
+  z: number;
+  rotY: number;
 }
 
 export interface DeviceCapabilities {

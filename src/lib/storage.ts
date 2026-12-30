@@ -62,6 +62,12 @@ export const DEFAULT_STATE: CompanionState = {
   unlockedJokes: [],
   highScoreWaffles: 0,
   highScoreWins: 0,
+  playerAvatar: 'boy',
+  roomItems: [
+    {id: 'rug-1', kind: 'rug', x: 0, z: 0.4, rotY: 0},
+    {id: 'shelf-1', kind: 'bookshelf', x: -3.2, z: -3.2, rotY: 0},
+    {id: 'plant-1', kind: 'plant', x: 3.3, z: -3.1, rotY: 0},
+  ],
 };
 
 export function loadCompanionState(): CompanionState {
@@ -100,6 +106,8 @@ export function loadCompanionState(): CompanionState {
       unlockedJokes: Array.isArray(parsed.unlockedJokes) ? parsed.unlockedJokes : [],
       highScoreWaffles: typeof parsed.highScoreWaffles === 'number' ? parsed.highScoreWaffles : 0,
       highScoreWins: typeof parsed.highScoreWins === 'number' ? parsed.highScoreWins : 0,
+      playerAvatar: parsed.playerAvatar === 'girl' ? 'girl' : 'boy',
+      roomItems: Array.isArray(parsed.roomItems) ? parsed.roomItems : DEFAULT_STATE.roomItems,
     };
   } catch {
     return DEFAULT_STATE;

@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {Expression} from '../types';
+import {getHatById} from '../lib/catalog';
 
 export interface PipStateInput {
   expression: Expression;
@@ -8,6 +9,9 @@ export interface PipStateInput {
   isThinking: boolean;
   isListening: boolean;
   latestLine: string;
+  buddyName?: string;
+  buddyColor?: string;
+  equippedHat?: string;
 }
 
 const PIP_IMAGES: Record<Expression, string> = {
@@ -94,8 +98,10 @@ export function useSmileyPip(state: PipStateInput) {
   const tickRef = useRef(0);
 
   const [isPipActive, setIsPipActive] = useState(false);
+  const [isInAppFloat, setIsInAppFloat] = useState(false);
   const [pipError, setPipError] = useState<string | null>(null);
   const [isSupported, setIsSupported] = useState(false);
+  const verifyTimerRef = useRef<number | null>(null);
 
   stateRef.current = state;
 
@@ -185,7 +191,7 @@ export function useSmileyPip(state: PipStateInput) {
     ctx.font = 'bold 21px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillText('Smiley Buddy', 66, 47);
+    ctx.fillText(s.buddyName || 'Smiley Buddy', 66, 47);
 
     ctx.fillStyle = '#4B6B7A';
     ctx.font = '600 17px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
@@ -215,8 +221,8 @@ export function useSmileyPip(state: PipStateInput) {
     ctx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
     ctx.fillStyle = HALO_HEX[s.expression] || HALO_HEX.happy;
     ctx.fill();
-    ctx.lineWidth = s.isSpeaking ? 5 : 3;
-    ctx.strokeStyle = s.isSpeaking ? '#0092AD' : s.isListening ? '#DC2626' : 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = s.isSpeaking ? 6 : 4;
+    ctx.strokeStyle = s.isSpeaking ? '#0092AD' : s.isListening ? '#DC2626' : s.buddyColor || '#0CA4FD';
     ctx.stroke();
 
     // Draw Smiley's actual expression PNG cleanly inside the halo
@@ -232,8 +238,8 @@ export function useSmileyPip(state: PipStateInput) {
       ctx.drawImage(img, cx - size / 2, cy - size / 2 + bobY, size, size);
       ctx.restore();
     } else {
-      // Clean blue circle fallback before image finishes loading
-      ctx.fillStyle = '#0CA4FD';
+      // Clean colored circle fallback before image finishes loading
+      ctx.fillStyle = s.buddyColor || '#0CA4FD';
       ctx.beginPath();
       ctx.arc(cx, cy, 74, 0, Math.PI * 2);
       ctx.fill();
@@ -250,7 +256,15 @@ export function useSmileyPip(state: PipStateInput) {
       ctx.stroke();
     }
 
-    // Bottom caption bubble showing Smiley's latest line
+    if (s.equippedHat && s.equippedHat !== 'none') {
+      const hat = getHatById(s.equippedHat);
+      ctx.font = '42px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(hat.emoji, cx, cy - baseRadius + 6);
+    }
+
+    // Bottom caption bubble showing latest line
     ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
     drawRoundedRect(ctx, 22, 368, W - 44, 88, 22);
     ctx.fill();
@@ -289,7 +303,12 @@ export function useSmileyPip(state: PipStateInput) {
       if (listenersAttachedRef.current) return;
       listenersAttachedRef.current = true;
       const onEnter = () => {
+        if (verifyTimerRef.current !== null) {
+          clearTimeout(verifyTimerRef.current);
+          verifyTimerRef.current = null;
+        }
         setIsPipActive(true);
+        setIsInAppFloat(false);
         setPipError(null);
         startDrawLoop();
       };
@@ -339,6 +358,10 @@ export function useSmileyPip(state: PipStateInput) {
   // Clean up on unmount
   useEffect(() => {
     return () => {
+      if (verifyTimerRef.current !== null) {
+        clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = null;
+      }
       stopDrawLoop();
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
@@ -347,42 +370,53 @@ export function useSmileyPip(state: PipStateInput) {
     };
   }, [stopDrawLoop]);
 
+  const closeFloat = useCallback(async () => {
+    if (verifyTimerRef.current !== null) {
+      clearTimeout(verifyTimerRef.current);
+      verifyTimerRef.current = null;
+    }
+    const video = videoRef.current;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (video && typeof video.webkitSetPresentationMode === 'function') {
+        if (video.webkitPresentationMode === 'picture-in-picture') {
+          video.webkitSetPresentationMode('inline');
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    setIsPipActive(false);
+    setIsInAppFloat(false);
+    stopDrawLoop();
+  }, [stopDrawLoop]);
+
   const togglePip = useCallback(async () => {
     setPipError(null);
-    const video = videoRef.current;
-    if (!canvasRef.current || !video) {
-      setPipError('Float window is still loading—tap again in a second!');
+
+    if (isPipActive || isInAppFloat) {
+      await closeFloat();
       return;
     }
 
-    // Exit PiP if already floating
-    if (isPipActive) {
-      try {
-        if (document.pictureInPictureElement) {
-          await document.exitPictureInPicture();
-        } else if (typeof video.webkitSetPresentationMode === 'function') {
-          video.webkitSetPresentationMode('inline');
-        }
-      } catch {
-        // Ignore
-      }
-      setIsPipActive(false);
-      stopDrawLoop();
+    const video = videoRef.current;
+    if (!canvasRef.current || !video) {
+      setIsInAppFloat(true);
       return;
     }
 
     const ready = prewarmStream();
     if (!ready) {
-      setPipError(
-        'Floating window is not supported on this browser. Try Safari on iPhone/iPad (16+) or Chrome/Edge!',
-      );
+      setIsInAppFloat(true);
+      setPipError('Opened mini window inside app. For floating over other apps, open in Safari 16+ or Chrome!');
       return;
     }
 
     startDrawLoop();
 
-    // CRITICAL for iOS/iPadOS Safari: trigger play() and webkitSetPresentationMode()
-    // SYNCHRONOUSLY inside the tap without an await in between, or Safari drops the user gesture!
+    // Try iOS/iPadOS Safari native PiP synchronously inside the tap gesture,
+    // WITHOUT lying and setting isPipActive=true before confirming WebKit actually popped it out!
     if (typeof video.webkitSetPresentationMode === 'function') {
       try {
         const playPromise = video.play();
@@ -390,7 +424,20 @@ export function useSmileyPip(state: PipStateInput) {
           playPromise.catch(() => {});
         }
         video.webkitSetPresentationMode('picture-in-picture');
-        setIsPipActive(true);
+
+        if (verifyTimerRef.current !== null) clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = window.setTimeout(() => {
+          verifyTimerRef.current = null;
+          if (video.webkitPresentationMode === 'picture-in-picture') {
+            setIsPipActive(true);
+          } else {
+            // Safari blocked/ignored native PiP -> pop out our real draggable mini window instead!
+            stopDrawLoop();
+            setIsPipActive(false);
+            setIsInAppFloat(true);
+            setPipError('Your browser blocked system PiP, so I opened a draggable mini window right here!');
+          }
+        }, 650);
         return;
       } catch {
         // Fall through to standard PiP attempt below
@@ -401,30 +448,31 @@ export function useSmileyPip(state: PipStateInput) {
       try {
         await video.play();
         await video.requestPictureInPicture();
-        setIsPipActive(true);
-        return;
+        // enterpictureinpicture event confirms native PiP cleanly; double-check fallback
+        if (document.pictureInPictureElement === video) {
+          setIsPipActive(true);
+          return;
+        }
       } catch {
-        stopDrawLoop();
-        setPipError(
-          'Could not pop out the floating window. On iPhone/iPad, open in Safari (not inside another app) and tap Float again.',
-        );
-        return;
+        // Fall through to guaranteed draggable in-app floating window!
       }
     }
 
     stopDrawLoop();
-    setPipError(
-      'Floating window is not supported on this browser. Try Safari on iPhone/iPad (16+) or Chrome/Edge!',
-    );
-  }, [isPipActive, prewarmStream, startDrawLoop, stopDrawLoop]);
+    setIsInAppFloat(true);
+    setPipError('Opened a draggable mini window here! (System PiP over other apps needs Safari 16+ or Chrome outside iframes.)');
+  }, [closeFloat, isInAppFloat, isPipActive, prewarmStream, startDrawLoop, stopDrawLoop]);
 
   return {
     canvasRef,
     videoRef,
-    isPipActive,
+    isPipActive: isPipActive || isInAppFloat,
+    isNativePip: isPipActive,
+    isInAppFloat,
     isPipSupported: isSupported,
     pipError,
     prewarmStream,
+    closeFloat,
     togglePip,
   };
 }
