@@ -1,7 +1,7 @@
-import {useRef, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {GripHorizontal, Square, X} from 'lucide-react';
 import type {Expression} from '../types';
-import {getBuddyColorOption, getHatById} from '../lib/catalog';
+import {getBuddyColorOption} from '../lib/catalog';
 
 interface FloatingMiniBuddyProps {
   buddyName: string;
@@ -12,38 +12,41 @@ interface FloatingMiniBuddyProps {
   isSpeaking: boolean;
   isListening: boolean;
   latestLine: string;
+  draw3DFrame?: (ctx: CanvasRenderingContext2D, width: number, height: number) => boolean;
   onPoke: () => void;
   onStopSpeaking: () => void;
   onClose: () => void;
 }
 
-const MINI_MEDIA: Record<Expression, string> = {
-  happy: '/smiley/happy.png',
-  excited: '/smiley/excited.gif',
-  idle: '/smiley/idle.gif',
-  sad: '/smiley/sad.gif',
-  shocked: '/smiley/shocked.gif',
-  sigh: '/smiley/sigh.gif',
-  mad: '/smiley/sigh.gif',
-};
-
 export function FloatingMiniBuddy({
   buddyName,
   buddyColor,
-  equippedHat,
-  expression,
   moodLabel,
   isSpeaking,
   isListening,
   latestLine,
+  draw3DFrame,
   onPoke,
   onStopSpeaking,
   onClose,
 }: FloatingMiniBuddyProps) {
   const [pos, setPos] = useState({x: 16, y: 88});
   const dragRef = useRef<{startX: number; startY: number; origX: number; origY: number} | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const drawRef = useRef(draw3DFrame);
+  drawRef.current = draw3DFrame;
   const colorOpt = getBuddyColorOption(buddyColor);
-  const hat = getHatById(equippedHat);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const c = previewCanvasRef.current;
+      if (!c) return;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      drawRef.current?.(ctx, c.width, c.height);
+    }, 48);
+    return () => clearInterval(id);
+  }, []);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     dragRef.current = {
@@ -60,7 +63,7 @@ export function FloatingMiniBuddy({
     const dx = e.clientX - dragRef.current.startX;
     const dy = e.clientY - dragRef.current.startY;
     const maxX = Math.max(16, window.innerWidth - 220);
-    const maxY = Math.max(16, window.innerHeight - 230);
+    const maxY = Math.max(16, window.innerHeight - 250);
     setPos({
       x: Math.max(8, Math.min(maxX, dragRef.current.origX + dx)),
       y: Math.max(8, Math.min(maxY, dragRef.current.origY + dy)),
@@ -74,7 +77,7 @@ export function FloatingMiniBuddy({
   return (
     <div
       style={{left: `${pos.x}px`, top: `${pos.y}px`, borderColor: colorOpt.hex}}
-      className="fixed z-50 w-[208px] rounded-3xl bg-white/97 border-2 shadow-2xl overflow-hidden select-none touch-none"
+      className="fixed z-50 w-[212px] rounded-3xl bg-white border-2 shadow-2xl overflow-hidden select-none touch-none"
       role="dialog"
       aria-label={`${buddyName} floating window`}
     >
@@ -100,34 +103,29 @@ export function FloatingMiniBuddy({
         </button>
       </div>
 
-      {/* Live buddy stage */}
-      <div className="p-3 flex flex-col items-center text-center">
+      {/* Live 3D buddy mirror */}
+      <div className="p-2.5 flex flex-col items-center text-center">
         <button
           type="button"
           onClick={onPoke}
           aria-label={`Tap ${buddyName}`}
-          className={`relative w-24 h-24 rounded-full flex items-center justify-center cursor-pointer transition-transform active:scale-95 ${
+          className={`relative w-full aspect-square rounded-2xl overflow-hidden cursor-pointer transition-transform active:scale-95 ${
             isListening ? 'ring-4 ring-[#00B8D4]/50' : ''
           }`}
           style={{backgroundColor: colorOpt.softBg}}
         >
-          {equippedHat !== 'none' && (
-            <span className="absolute -top-2.5 left-1/2 -translate-x-1/2 text-base leading-none bg-white border border-[#DCE8F0] rounded-full px-1.5 py-0.5 shadow-sm">
-              {hat.emoji}
-            </span>
-          )}
-          <img
-            src={MINI_MEDIA[expression] || MINI_MEDIA.happy}
-            alt={buddyName}
-            draggable={false}
-            className="w-20 h-20 object-contain"
+          <canvas
+            ref={previewCanvasRef}
+            width={280}
+            height={280}
+            className="w-full h-full block"
           />
         </button>
 
         <div className="mt-1.5 text-[10px] font-bold uppercase tracking-wide text-[#00859E]">
           {isSpeaking ? 'Speaking' : isListening ? 'Listening' : moodLabel}
         </div>
-        <p className="mt-1 text-xs font-semibold text-[#0D2532] line-clamp-2 leading-snug">
+        <p className="mt-0.5 text-xs font-semibold text-[#0D2532] line-clamp-2 leading-snug">
           {latestLine}
         </p>
 

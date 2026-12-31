@@ -280,11 +280,16 @@ export function ShopPanel({
         </div>
       </section>
 
-      {/* Room Themes Shop */}
+      {/* Infinite 3D Backgrounds Shop */}
       <section className="space-y-3">
-        <h3 className="font-display text-lg font-extrabold text-[#0D2532]">
-          Room &amp; Island Themes
-        </h3>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-display text-lg font-extrabold text-[#0D2532]">
+            Backgrounds &amp; Worlds
+          </h3>
+          <span className="text-xs font-semibold text-[#5C7A89]">
+            {ROOM_THEMES.length} skies to unlock
+          </span>
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {ROOM_THEMES.map((theme) => {
             const owned = state.ownedThemes.includes(theme.id);

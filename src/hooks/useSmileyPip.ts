@@ -12,27 +12,9 @@ export interface PipStateInput {
   buddyName?: string;
   buddyColor?: string;
   equippedHat?: string;
+  /** Draws the LIVE 3D Smiley directly into the PiP canvas so Float shows the real 3D character! */
+  draw3DFrame?: (ctx: CanvasRenderingContext2D, width: number, height: number) => boolean;
 }
-
-const PIP_IMAGES: Record<Expression, string> = {
-  happy: '/smiley/happy.png',
-  excited: '/smiley/excited.png',
-  idle: '/smiley/idle.png',
-  sad: '/smiley/sad.png',
-  shocked: '/smiley/shocked.png',
-  sigh: '/smiley/sigh.png',
-  mad: '/smiley/sigh.png',
-};
-
-const HALO_HEX: Record<Expression, string> = {
-  happy: '#DFF6FA',
-  excited: '#D6F5FA',
-  idle: '#E5F4F8',
-  sad: '#E4EEF6',
-  shocked: '#FFF0E0',
-  sigh: '#E8F1F5',
-  mad: '#FDE8E8',
-};
 
 interface WebkitPipVideo extends HTMLVideoElement {
   webkitSupportsPresentationMode?: (mode: string) => boolean;
@@ -40,6 +22,13 @@ interface WebkitPipVideo extends HTMLVideoElement {
   webkitPresentationMode?: string;
   autoPictureInPicture?: boolean;
 }
+
+type MaybeDocPipWindow = {
+  documentPictureInPicture?: {
+    requestWindow: (opts?: {width?: number; height?: number}) => Promise<Window>;
+    window: Window | null;
+  };
+};
 
 function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
   const words = text.replace(/\s+/g, ' ').trim().split(' ');
@@ -92,9 +81,13 @@ export function useSmileyPip(state: PipStateInput) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<WebkitPipVideo | null>(null);
   const stateRef = useRef<PipStateInput>(state);
-  const imagesRef = useRef<Partial<Record<string, HTMLImageElement>>>({});
+  const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawTimerRef = useRef<number | null>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const docPipWinRef = useRef<Window | null>(null);
+  const docPipCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const keepAliveCtxRef = useRef<AudioContext | null>(null);
   const tickRef = useRef(0);
 
   const [isPipActive, setIsPipActive] = useState(false);
@@ -105,9 +98,12 @@ export function useSmileyPip(state: PipStateInput) {
 
   stateRef.current = state;
 
-  // Detect browser Picture-in-Picture support (Standard + iOS/iPadOS WebKit)
+  // Detect browser Picture-in-Picture support (Standard + iOS/iPadOS WebKit + Document PiP)
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const hasDocPip = Boolean(
+      (window as unknown as MaybeDocPipWindow).documentPictureInPicture?.requestWindow,
+    );
     const probe = document.createElement('video') as WebkitPipVideo;
     const hasStandard =
       Boolean(document.pictureInPictureEnabled) &&
@@ -120,49 +116,59 @@ export function useSmileyPip(state: PipStateInput) {
       (typeof HTMLCanvasElement.prototype.captureStream === 'function' ||
         typeof (HTMLCanvasElement.prototype as unknown as {mozCaptureStream?: unknown})
           .mozCaptureStream === 'function');
-    setIsSupported((hasStandard || hasWebkit) && canCapture);
+    setIsSupported(hasDocPip || ((hasStandard || hasWebkit) && canCapture));
   }, []);
 
-  // Preload static PNG expressions so canvas always renders crisp images
-  useEffect(() => {
-    Object.values(PIP_IMAGES).forEach((src) => {
-      if (imagesRef.current[src]) return;
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.src = src;
-      imagesRef.current[src] = img;
-    });
-  }, []);
-
-  const drawFrame = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+  /** Render the LIVE 3D Smiley scene (or last cached frame while backgrounded) with crisp chrome. */
+  const renderLive3DToCanvas = useCallback((canvas: HTMLCanvasElement) => {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-
     const s = stateRef.current;
     tickRef.current += 1;
-    const t = tickRef.current * 0.14;
     const W = canvas.width;
     const H = canvas.height;
 
-    // Warm sky-blue gradient background matching the app
-    const grad = ctx.createLinearGradient(0, 0, 0, H);
-    grad.addColorStop(0, '#DDF2FC');
-    grad.addColorStop(1, '#B6E0F8');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, W, H);
+    if (!lastFrameCanvasRef.current) {
+      const off = document.createElement('canvas');
+      off.width = W;
+      off.height = H;
+      lastFrameCanvasRef.current = off;
+    }
+    const cache = lastFrameCanvasRef.current;
+    const cacheCtx = cache.getContext('2d');
 
-    // Subtle soft drifting background circles
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.32)';
-    ctx.beginPath();
-    ctx.arc(82 + Math.sin(t * 0.4) * 14, 96 + Math.cos(t * 0.35) * 10, 44, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(412 + Math.cos(t * 0.3) * 12, 340 + Math.sin(t * 0.45) * 10, 52, 0, Math.PI * 2);
-    ctx.fill();
+    // 1. Capture live 3D frame when foregrounded (and cache it so OS PiP never turns black when hidden!)
+    let drewFresh = false;
+    if (cacheCtx && document.visibilityState !== 'hidden') {
+      try {
+        drewFresh = s.draw3DFrame?.(cacheCtx, cache.width, cache.height) ?? false;
+      } catch {
+        drewFresh = false;
+      }
+    }
+    if (drewFresh || (cache.width > 0 && cache.height > 0)) {
+      const drift = Math.sin(tickRef.current * 0.14) * (s.isSpeaking ? 3.5 : 1.5);
+      const scale = s.isSpeaking ? 1.02 + Math.abs(Math.sin(tickRef.current * 0.25)) * 0.02 : 1.0;
+      ctx.save();
+      ctx.fillStyle = '#9AD7FA';
+      ctx.fillRect(0, 0, W, H);
+      ctx.translate(W / 2, H / 2 + drift);
+      ctx.scale(scale, scale);
+      ctx.drawImage(cache, -W / 2, -H / 2, W, H);
+      ctx.restore();
+    } else {
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#9AD7FA');
+      grad.addColorStop(1, '#D8F1FD');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = s.buddyColor || '#0CA4FD';
+      ctx.beginPath();
+      ctx.arc(W / 2, H * 0.44, Math.min(W, H) * 0.24, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
-    // Top status pill bar
+    // 2. Crisp floating name + live status bar at top
     const statusText = s.isThinking
       ? 'Thinking...'
       : s.isSpeaking
@@ -178,123 +184,101 @@ export function useSmileyPip(state: PipStateInput) {
           ? '#D97706'
           : '#0E8A5D';
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
-    drawRoundedRect(ctx, 24, 22, W - 48, 50, 25);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    drawRoundedRect(ctx, 18, 16, W - 36, 44, 22);
     ctx.fill();
 
     ctx.fillStyle = dotColor;
     ctx.beginPath();
-    ctx.arc(48, 47, 8, 0, Math.PI * 2);
+    ctx.arc(40, 38, 7, 0, Math.PI * 2);
     ctx.fill();
 
     ctx.fillStyle = '#0D2532';
-    ctx.font = 'bold 21px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = 'bold 19px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillText(s.buddyName || 'Smiley Buddy', 66, 47);
+    ctx.fillText(s.buddyName || 'Smiley Buddy', 56, 38);
 
     ctx.fillStyle = '#4B6B7A';
-    ctx.font = '600 17px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '600 15px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(statusText.slice(0, 18), W - 44, 47);
+    ctx.fillText(statusText.slice(0, 18), W - 36, 38);
 
-    // Center pulsing ring + circular halo
-    const cx = W / 2;
-    const cy = 222;
-    const baseRadius = 114;
-    const pulse = s.isSpeaking
-      ? Math.sin(t * 2.2) * 11
-      : s.isListening
-        ? Math.sin(t * 1.4) * 7
-        : Math.sin(t * 0.6) * 3;
-
-    if (s.isSpeaking || s.isListening) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, baseRadius + 16 + pulse, 0, Math.PI * 2);
-      ctx.fillStyle = s.isListening
-        ? 'rgba(220, 38, 38, 0.16)'
-        : 'rgba(0, 146, 173, 0.2)';
-      ctx.fill();
-    }
-
-    ctx.beginPath();
-    ctx.arc(cx, cy, baseRadius, 0, Math.PI * 2);
-    ctx.fillStyle = HALO_HEX[s.expression] || HALO_HEX.happy;
-    ctx.fill();
-    ctx.lineWidth = s.isSpeaking ? 6 : 4;
-    ctx.strokeStyle = s.isSpeaking ? '#0092AD' : s.isListening ? '#DC2626' : s.buddyColor || '#0CA4FD';
-    ctx.stroke();
-
-    // Draw Smiley's actual expression PNG cleanly inside the halo
-    const imgSrc = PIP_IMAGES[s.expression] || PIP_IMAGES.happy;
-    const img = imagesRef.current[imgSrc];
-    if (img && img.complete && img.naturalWidth > 0) {
-      const size = 204;
-      const bobY = s.isSpeaking ? Math.sin(t * 2.2) * 4 : Math.sin(t * 0.7) * 2;
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, baseRadius - 6, 0, Math.PI * 2);
-      ctx.clip();
-      ctx.drawImage(img, cx - size / 2, cy - size / 2 + bobY, size, size);
-      ctx.restore();
-    } else {
-      // Clean colored circle fallback before image finishes loading
-      ctx.fillStyle = s.buddyColor || '#0CA4FD';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 74, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#0D2532';
-      ctx.beginPath();
-      ctx.arc(cx - 24, cy - 12, 9, 0, Math.PI * 2);
-      ctx.arc(cx + 24, cy - 12, 9, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.beginPath();
-      ctx.lineWidth = 7;
-      ctx.lineCap = 'round';
-      ctx.strokeStyle = '#0D2532';
-      ctx.arc(cx, cy + 6, 32, 0.2 * Math.PI, 0.8 * Math.PI);
-      ctx.stroke();
-    }
-
-    if (s.equippedHat && s.equippedHat !== 'none') {
-      const hat = getHatById(s.equippedHat);
-      ctx.font = '42px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(hat.emoji, cx, cy - baseRadius + 6);
-    }
-
-    // Bottom caption bubble showing latest line
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
-    drawRoundedRect(ctx, 22, 368, W - 44, 88, 22);
+    // 3. Clean caption bubble at bottom showing latest line
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    drawRoundedRect(ctx, 16, H - 96, W - 32, 80, 20);
     ctx.fill();
 
     ctx.fillStyle = '#0D2532';
-    ctx.font = 'bold 20px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = 'bold 18px "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const caption = wrapLines(ctx, s.latestLine || "Hey! I'm Smiley Buddy!", W - 88, 2);
+    const caption = wrapLines(ctx, s.latestLine || "Hey! I'm Smiley Buddy!", W - 72, 2);
     if (caption.length === 1) {
-      ctx.fillText(caption[0], W / 2, 412);
+      ctx.fillText(caption[0], W / 2, H - 56);
     } else {
-      ctx.fillText(caption[0], W / 2, 398);
-      ctx.fillText(caption[1], W / 2, 426);
+      ctx.fillText(caption[0], W / 2, H - 69);
+      ctx.fillText(caption[1], W / 2, H - 43);
     }
   }, []);
+
+  const drawFrame = useCallback(() => {
+    if (canvasRef.current) {
+      renderLive3DToCanvas(canvasRef.current);
+    }
+    if (docPipCanvasRef.current) {
+      renderLive3DToCanvas(docPipCanvasRef.current);
+    }
+  }, [renderLive3DToCanvas]);
 
   const stopDrawLoop = useCallback(() => {
     if (drawTimerRef.current !== null) {
       clearInterval(drawTimerRef.current);
       drawTimerRef.current = null;
     }
+    if (workerRef.current) {
+      try {
+        workerRef.current.terminate();
+      } catch {
+        // Ignore
+      }
+      workerRef.current = null;
+    }
   }, []);
 
   const startDrawLoop = useCallback(() => {
     stopDrawLoop();
     drawFrame();
-    // Use setInterval instead of requestAnimationFrame so frames keep updating when tab is hidden
-    drawTimerRef.current = window.setInterval(drawFrame, 120);
+    // Use an unthrottled Web Worker timer so OS Picture-in-Picture stays alive when you LEAVE the app!
+    try {
+      const code = 'let t=setInterval(()=>postMessage(0),42);onmessage=()=>clearInterval(t);';
+      const url = URL.createObjectURL(new Blob([code], {type: 'text/javascript'}));
+      const w = new Worker(url);
+      w.onmessage = () => drawFrame();
+      URL.revokeObjectURL(url);
+      workerRef.current = w;
+    } catch {
+      drawTimerRef.current = window.setInterval(drawFrame, 42);
+    }
   }, [drawFrame, stopDrawLoop]);
+
+  // Keep OS MediaSession alive & pump fresh frame immediately when tab visibility changes
+  useEffect(() => {
+    const onVis = () => {
+      if (isPipActive) {
+        drawFrame();
+        if ('mediaSession' in navigator) {
+          try {
+            navigator.mediaSession.playbackState = 'playing';
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [drawFrame, isPipActive]);
 
   const listenersAttachedRef = useRef(false);
 
@@ -343,7 +327,27 @@ export function useSmileyPip(state: PipStateInput) {
         (canvas as unknown as {mozCaptureStream?: (fps?: number) => MediaStream})
           .mozCaptureStream?.bind(canvas);
       if (!capture) return false;
-      streamRef.current = capture(15);
+      const stream = capture(24);
+      // Attach a near-silent audio track so iOS/iPadOS Safari keeps OS PiP floating when leaving the app!
+      try {
+        const Ctx =
+          window.AudioContext ||
+          (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
+        if (Ctx && !keepAliveCtxRef.current) {
+          const actx = new Ctx();
+          const osc = actx.createOscillator();
+          const gain = actx.createGain();
+          gain.gain.value = 0.0001;
+          const dest = actx.createMediaStreamDestination();
+          osc.connect(gain).connect(dest);
+          osc.start();
+          keepAliveCtxRef.current = actx;
+          dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+        }
+      } catch {
+        // Silent audio track optional on browsers that don't need it
+      }
+      streamRef.current = stream;
     }
     if (video.srcObject !== streamRef.current) {
       video.srcObject = streamRef.current;
@@ -363,6 +367,23 @@ export function useSmileyPip(state: PipStateInput) {
         verifyTimerRef.current = null;
       }
       stopDrawLoop();
+      if (docPipWinRef.current) {
+        try {
+          docPipWinRef.current.close();
+        } catch {
+          // Ignore
+        }
+        docPipWinRef.current = null;
+        docPipCanvasRef.current = null;
+      }
+      if (keepAliveCtxRef.current) {
+        try {
+          keepAliveCtxRef.current.close();
+        } catch {
+          // Ignore
+        }
+        keepAliveCtxRef.current = null;
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((t) => t.stop());
         streamRef.current = null;
@@ -374,6 +395,15 @@ export function useSmileyPip(state: PipStateInput) {
     if (verifyTimerRef.current !== null) {
       clearTimeout(verifyTimerRef.current);
       verifyTimerRef.current = null;
+    }
+    if (docPipWinRef.current) {
+      try {
+        docPipWinRef.current.close();
+      } catch {
+        // Ignore
+      }
+      docPipWinRef.current = null;
+      docPipCanvasRef.current = null;
     }
     const video = videoRef.current;
     try {
@@ -401,66 +431,93 @@ export function useSmileyPip(state: PipStateInput) {
     }
 
     const video = videoRef.current;
-    if (!canvasRef.current || !video) {
-      setIsInAppFloat(true);
-      return;
-    }
+    if (canvasRef.current && video) {
+      const ready = prewarmStream();
+      if (ready) {
+        startDrawLoop();
 
-    const ready = prewarmStream();
-    if (!ready) {
-      setIsInAppFloat(true);
-      setPipError('Opened mini window inside app. For floating over other apps, open in Safari 16+ or Chrome!');
-      return;
-    }
+        // 1. PRIORITY: Native iOS/iPadOS Safari OS Picture-in-Picture (floats over Home Screen & ALL apps!)
+        if (typeof video.webkitSetPresentationMode === 'function') {
+          try {
+            const p = video.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+            video.webkitSetPresentationMode('picture-in-picture');
 
-    startDrawLoop();
-
-    // Try iOS/iPadOS Safari native PiP synchronously inside the tap gesture,
-    // WITHOUT lying and setting isPipActive=true before confirming WebKit actually popped it out!
-    if (typeof video.webkitSetPresentationMode === 'function') {
-      try {
-        const playPromise = video.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(() => {});
-        }
-        video.webkitSetPresentationMode('picture-in-picture');
-
-        if (verifyTimerRef.current !== null) clearTimeout(verifyTimerRef.current);
-        verifyTimerRef.current = window.setTimeout(() => {
-          verifyTimerRef.current = null;
-          if (video.webkitPresentationMode === 'picture-in-picture') {
-            setIsPipActive(true);
-          } else {
-            // Safari blocked/ignored native PiP -> pop out our real draggable mini window instead!
-            stopDrawLoop();
-            setIsPipActive(false);
-            setIsInAppFloat(true);
-            setPipError('Your browser blocked system PiP, so I opened a draggable mini window right here!');
+            if (verifyTimerRef.current !== null) clearTimeout(verifyTimerRef.current);
+            verifyTimerRef.current = window.setTimeout(() => {
+              verifyTimerRef.current = null;
+              if (video.webkitPresentationMode === 'picture-in-picture') {
+                setIsPipActive(true);
+              } else {
+                stopDrawLoop();
+                setIsPipActive(false);
+                setIsInAppFloat(true);
+                setPipError(
+                  'To keep Smiley floating over other apps, open the app directly in Safari (not inside a preview frame).',
+                );
+              }
+            }, 650);
+            return;
+          } catch {
+            // Fall through
           }
-        }, 650);
-        return;
-      } catch {
-        // Fall through to standard PiP attempt below
+        }
+
+        // 2. PRIORITY: Native OS video Picture-in-Picture (stays floating across tabs & ALL desktop apps!)
+        if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled) {
+          try {
+            await video.play();
+            await video.requestPictureInPicture();
+            if (document.pictureInPictureElement === video) {
+              setIsPipActive(true);
+              return;
+            }
+          } catch {
+            // Fall through to Document PiP
+          }
+        }
       }
     }
 
-    if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled) {
+    // 3. Fallback: Document Picture-in-Picture (always-on-top mini window on Chrome/Edge)
+    const docPip = (window as unknown as MaybeDocPipWindow).documentPictureInPicture;
+    if (docPip?.requestWindow) {
       try {
-        await video.play();
-        await video.requestPictureInPicture();
-        // enterpictureinpicture event confirms native PiP cleanly; double-check fallback
-        if (document.pictureInPictureElement === video) {
-          setIsPipActive(true);
-          return;
-        }
+        const pipWin = await docPip.requestWindow({width: 340, height: 340});
+        docPipWinRef.current = pipWin;
+        pipWin.document.title = stateRef.current.buddyName || 'Smiley Buddy';
+        pipWin.document.body.style.margin = '0';
+        pipWin.document.body.style.padding = '0';
+        pipWin.document.body.style.overflow = 'hidden';
+        pipWin.document.body.style.background = '#9AD7FA';
+        const c = pipWin.document.createElement('canvas');
+        c.width = 480;
+        c.height = 480;
+        c.style.width = '100vw';
+        c.style.height = '100vh';
+        c.style.display = 'block';
+        pipWin.document.body.appendChild(c);
+        docPipCanvasRef.current = c;
+        pipWin.addEventListener('pagehide', () => {
+          docPipWinRef.current = null;
+          docPipCanvasRef.current = null;
+          setIsPipActive(false);
+          stopDrawLoop();
+        });
+        setIsPipActive(true);
+        setIsInAppFloat(false);
+        startDrawLoop();
+        return;
       } catch {
-        // Fall through to guaranteed draggable in-app floating window!
+        // Blocked by iframe sandbox -> fall through to in-app 3D float
       }
     }
 
     stopDrawLoop();
     setIsInAppFloat(true);
-    setPipError('Opened a draggable mini window here! (System PiP over other apps needs Safari 16+ or Chrome outside iframes.)');
+    setPipError(
+      'System floating outside the app is blocked inside preview frames — open the app URL directly in Chrome or Safari to float over other apps!',
+    );
   }, [closeFloat, isInAppFloat, isPipActive, prewarmStream, startDrawLoop, stopDrawLoop]);
 
   return {

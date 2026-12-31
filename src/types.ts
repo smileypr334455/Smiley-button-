@@ -61,10 +61,8 @@ export interface ActivityItem {
 
 export interface VoiceSettings {
   autoSpeak: boolean;
-  voiceMode: 'ai' | 'cartoon' | 'buddy' | 'browser';
+  voiceMode: 'boy' | 'girl';
   sfxEnabled: boolean;
-  browserPitch: number;
-  browserRate: number;
 }
 
 export interface CompanionState {

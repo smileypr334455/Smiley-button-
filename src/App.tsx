@@ -1,16 +1,24 @@
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Brain,
+  ChevronDown,
   Coins,
   Gamepad2,
   MessageCircle,
+  MessageSquareText,
+  Mic,
+  MicOff,
   MonitorUp,
   PictureInPicture2,
+  Radio,
+  Send,
   ShoppingBag,
+  Sparkles,
   User,
   Volume2,
   VolumeX,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type {
   AppTab,
@@ -41,8 +49,17 @@ import {
 import {detectDeviceCapabilities} from './lib/device';
 import {playCartoonSfx, speakAsBloop, stopAllSpeech, unlockAudioForIOS} from './lib/audio';
 import {useOnlineStatus} from './hooks/usePWAInstall';
-import {SmileyStage} from './components/SmileyStage';
-import {VoiceControls} from './components/VoiceControls';
+import {
+  InfiniteSmileyWorld,
+  type InfiniteWorldHandle,
+} from './components/InfiniteSmileyWorld';
+import {
+  PROP_LIBRARY,
+  autoDetectPropFromConversation,
+  extractListItemsFromText,
+  type PropDefinition,
+  type PropId,
+} from './lib/propInteractions';
 import {ChatFeed} from './components/ChatFeed';
 import {ScreenPanel, type MovieSensitivity} from './components/ScreenPanel';
 import {MemoryPanel} from './components/MemoryPanel';
@@ -142,6 +159,12 @@ export default function App() {
   const [liveTranscript, setLiveTranscript] = useState('');
   const [handsFreeOn, setHandsFreeOn] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
+  const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
+  const [propsDrawerOpen, setPropsDrawerOpen] = useState(false);
+  const [propCategory, setPropCategory] = useState<'all' | PropDefinition['category']>('all');
+  const [activePropLabel, setActivePropLabel] = useState<string | null>(null);
+  const [playFullscreen, setPlayFullscreen] = useState(false);
 
   // Screen / camera state
   const [mediaMode, setMediaMode] = useState<'none' | 'screen' | 'camera'>('none');
@@ -182,6 +205,7 @@ export default function App() {
   const skipNextSaveRef = useRef(false);
   const tabRef = useRef<AppTab>('hangout');
   const playroomHandleRef = useRef<PlayroomHandle | null>(null);
+  const infiniteWorldRef = useRef<InfiniteWorldHandle | null>(null);
 
   stateRef.current = state;
   tokenRef.current = authToken;
@@ -524,6 +548,18 @@ export default function App() {
         setTab('hangout');
       }
 
+      let autoTriggeredProp = false;
+      if (tabRef.current !== 'play') {
+        const auto = autoDetectPropFromConversation(clean);
+        if (auto?.propId === 'clipboard' && auto.listItems && auto.listItems.length >= 2) {
+          infiniteWorldRef.current?.startClipboardSequence(auto.listItems);
+          autoTriggeredProp = true;
+        } else if (auto?.propId) {
+          infiniteWorldRef.current?.triggerProp(auto.propId, {silent: true});
+          autoTriggeredProp = true;
+        }
+      }
+
       let effectiveReactionHint = reactionHint;
       if (tabRef.current === 'play' && playroomHandleRef.current) {
         const lower = clean.toLowerCase();
@@ -539,15 +575,16 @@ export default function App() {
         }
         const wc = ph.getWorldContext();
         const gameContextParts = [
-          `We are inside the 3D Open-World Nature Forest game together right now (stay in character talking about this game—do NOT ignore what we're doing in the forest!).`,
-          `Area: ${wc.zone}.`,
+          `We are inside the 3D Survival Forest game together right now (stay in character talking about surviving—do NOT ignore what we're doing!).`,
+          `Area: ${wc.zone}. Day ${wc.dayNumber} (${wc.isNight ? 'NIGHT — monsters out!' : 'DAY'}).`,
           `Your mode: ${wc.buddyMode} (${wc.buddyDistanceMeters}m away from player).`,
-          `Player is holding: ${wc.playerHolding || 'nothing'}.`,
-          `You (${stateRef.current.buddyName || 'Smiley'}) are holding: ${wc.buddyHolding || 'nothing'}.`,
-          wc.nearbyItem ? `Item on the ground nearby: ${wc.nearbyItem}.` : '',
+          `Player is holding: ${wc.playerHolding || 'bare hands'}.`,
+          `Status: ${wc.survivalSummary}.`,
+          wc.buddyHunger < 35 ? `You are VERY HUNGRY (${wc.buddyHunger}%!) — ask the player for cooked meat or go eat near a lit campfire!` : '',
           wc.nearbyAnimal ? `Animated animal nearby: ${wc.nearbyAnimal}.` : '',
-          wc.groundItemsNearby.length ? `Other items nearby: ${wc.groundItemsNearby.join(', ')}.` : '',
+          wc.monstersNearby > 0 ? `DANGER: ${wc.monstersNearby} night monster(s) nearby!` : '',
           wc.recentEvent ? `Just happened: ${wc.recentEvent}.` : '',
+          wc.buddyRefusedNote ? `Important: ${wc.buddyRefusedNote}.` : '',
           reactionHint || '',
         ]
           .filter(Boolean)
@@ -580,6 +617,7 @@ export default function App() {
           memoryNote?: string;
           moodLabel?: string;
           activityDetected?: string;
+          prop?: string;
         };
 
         if (res.status === 401) {
@@ -592,6 +630,29 @@ export default function App() {
 
         const expr: Expression = data.expression || 'happy';
         const replyText = data.reply || 'Boing! Say that again, buddy!';
+
+        if (tabRef.current !== 'play' && !autoTriggeredProp) {
+          const validReplyProp =
+            data.prop && PROP_LIBRARY.some((p) => p.id === data.prop)
+              ? (data.prop as PropId)
+              : null;
+          if (validReplyProp === 'clipboard') {
+            const items = extractListItemsFromText(clean);
+            const replyItems = items.length >= 2 ? items : extractListItemsFromText(replyText);
+            infiniteWorldRef.current?.startClipboardSequence(
+              replyItems.length >= 2 ? replyItems : ['Idea #1', 'Idea #2', 'Fun plan!'],
+            );
+          } else if (validReplyProp) {
+            infiniteWorldRef.current?.triggerProp(validReplyProp, {silent: true});
+          } else {
+            const post = autoDetectPropFromConversation(clean, replyText);
+            if (post?.propId === 'clipboard' && post.listItems && post.listItems.length >= 2) {
+              infiniteWorldRef.current?.startClipboardSequence(post.listItems);
+            } else if (post?.propId) {
+              infiniteWorldRef.current?.triggerProp(post.propId, {silent: true});
+            }
+          }
+        }
 
         const bloopMsg: ChatMessage = {
           id: makeId(),
@@ -1291,6 +1352,49 @@ export default function App() {
     }
   }, []);
 
+  const handleWorldReaction = useCallback(
+    (text: string, expression: Expression, sfx: SfxType) => {
+      setState((prev) => ({
+        ...prev,
+        currentExpression: expression,
+        messages: [
+          ...prev.messages,
+          {
+            id: makeId(),
+            role: 'bloop',
+            text,
+            timestamp: formatTimeShort(),
+            expression,
+            sfx,
+            source: 'chat',
+          },
+        ],
+      }));
+      if (stateRef.current.voiceSettings.autoSpeak && !isSpeakingRef.current) {
+        speakReply(text, expression, 'Expressive goofy lively buddy voice', sfx);
+      } else if (stateRef.current.voiceSettings.sfxEnabled && sfx !== 'none') {
+        playCartoonSfx(sfx);
+      }
+    },
+    [speakReply],
+  );
+
+  const handleTriggerProp = useCallback((propId: PropId) => {
+    unlockAudioForIOS();
+    setPropsDrawerOpen(false);
+    setChatDrawerOpen(false);
+    if (tabRef.current !== 'hangout') {
+      setTab('hangout');
+      window.setTimeout(() => infiniteWorldRef.current?.triggerProp(propId), 60);
+    } else {
+      infiniteWorldRef.current?.triggerProp(propId);
+    }
+  }, []);
+
+  const handleChangePlayerAvatar = useCallback((avatar: 'boy' | 'girl') => {
+    setState((prev) => ({...prev, playerAvatar: avatar}));
+  }, []);
+
   const handleUpdateVoice = useCallback((patch: Partial<VoiceSettings>) => {
     if (patch.autoSpeak === false) {
       stopAllSpeech(setAudioLevel);
@@ -1487,6 +1591,12 @@ export default function App() {
     return `Hey! I'm ${state.buddyName || 'Smiley'}!`;
   }, [state.buddyName, state.messages]);
 
+  const draw3DFrame = useCallback(
+    (ctx: CanvasRenderingContext2D, width: number, height: number): boolean =>
+      infiniteWorldRef.current?.drawPreviewFrame(ctx, width, height) ?? false,
+    [],
+  );
+
   const {
     canvasRef: pipCanvasRef,
     videoRef: pipVideoRef,
@@ -1505,6 +1615,7 @@ export default function App() {
     buddyName: state.buddyName || 'Smiley',
     buddyColor: state.buddyColor,
     equippedHat: state.equippedHat,
+    draw3DFrame,
   });
 
   useEffect(() => {
@@ -1544,10 +1655,52 @@ export default function App() {
   ];
 
   const displayName = state.buddyName || 'Smiley';
+  const isPlayTab = tab === 'play';
+  const showChrome = !(isPlayTab && playFullscreen);
+  const canUseMic =
+    capabilities.supportsSpeechRecognition ||
+    (capabilities.supportsGetUserMedia && capabilities.supportsMediaRecorder);
+  const filteredProps =
+    propCategory === 'all'
+      ? PROP_LIBRARY
+      : PROP_LIBRARY.filter((p) => p.category === propCategory);
+
+  const handleSubmitDock = (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || isThinking) return;
+    setDraft('');
+    handleSendText(text, 'chat');
+  };
 
   return (
     <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
-      <SmileyBackdrop themeId={state.equippedTheme} />
+      {/* Full-screen Infinite 3D Space (unmounted only during Playroom forest game to save GPU on iPad) */}
+      {isPlayTab ? (
+        <SmileyBackdrop themeId={state.equippedTheme} />
+      ) : (
+        <InfiniteSmileyWorld
+          ref={infiniteWorldRef}
+          buddyName={displayName}
+          buddyColor={state.buddyColor}
+          equippedHat={state.equippedHat}
+          themeId={state.equippedTheme}
+          expression={state.currentExpression}
+          isSpeaking={isSpeaking}
+          isListening={isListening}
+          audioLevel={audioLevel}
+          sfxEnabled={state.voiceSettings.sfxEnabled}
+          panelOpen={tab !== 'hangout'}
+          onPoke={handlePoke}
+          onPhysicsReaction={handleWorldReaction}
+          onPropReaction={handleWorldReaction}
+          onClipboardComplete={(items) => {
+            showTransientNotice(`Drew a silly portrait after listing: ${items.slice(0, 3).join(', ')}!`);
+          }}
+          onActivePropChange={setActivePropLabel}
+        />
+      )}
+
       {/* Keep PiP canvas & video sized so iOS/iPadOS Safari actually decodes frames before entering PiP */}
       <canvas
         ref={pipCanvasRef}
@@ -1564,6 +1717,7 @@ export default function App() {
         className="fixed bottom-0 right-0 w-16 h-16 opacity-[0.02] pointer-events-none"
         aria-hidden="true"
       />
+
       {isInAppFloat && (
         <FloatingMiniBuddy
           buddyName={displayName}
@@ -1574,7 +1728,11 @@ export default function App() {
           isSpeaking={isSpeaking}
           isListening={isListening}
           latestLine={latestSmileyLine}
-          onPoke={handlePoke}
+          draw3DFrame={draw3DFrame}
+          onPoke={() => {
+            handlePoke();
+            infiniteWorldRef.current?.pulsePoke();
+          }}
           onStopSpeaking={() => {
             stopAllSpeech(setAudioLevel);
             setIsSpeaking(false);
@@ -1582,102 +1740,100 @@ export default function App() {
           onClose={closeFloat}
         />
       )}
-      {/* Clean 3-zone Top Bar */}
-      <header className="sticky top-0 z-30 bg-[#DCF0FB]/80 backdrop-blur-md border-b border-[#B7D9EE]/80 pt-safe">
-        <div className="max-w-7xl mx-auto h-14 sm:h-16 px-4 sm:px-6 flex items-center justify-between gap-4 sm:gap-8">
-          <a
-            href="#top"
-            onClick={(e) => {
-              e.preventDefault();
-              setTab('hangout');
-            }}
-            className="inline-flex items-center gap-2.5 font-display text-lg sm:text-xl font-extrabold tracking-tight text-[#0D2532] whitespace-nowrap shrink-0"
-          >
-            <img
-              src="/pwa-192x192.png"
-              alt="Smiley Buddy icon"
-              className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl object-cover shadow-sm border border-white/80"
-            />
-            <span>{displayName}</span>
-          </a>
 
-          <nav className="hidden md:flex items-center gap-7 text-sm font-bold">
-            {navItems.map((item) => (
+      {/* Minimal Top Bar — zero backdrop-blur over WebGL! Hidden in Playroom fullscreen */}
+      {showChrome && (
+        <header className="sticky top-0 z-30 bg-white/88 border-b border-[#CFE0EA]/90 pt-safe">
+          <div className="max-w-7xl mx-auto h-13 sm:h-14 px-3.5 sm:px-6 flex items-center justify-between gap-3">
+            <a
+              href="#top"
+              onClick={(e) => {
+                e.preventDefault();
+                setTab('hangout');
+                setPropsDrawerOpen(false);
+                setChatDrawerOpen(false);
+              }}
+              className="inline-flex items-center gap-2 font-display text-base sm:text-lg font-extrabold tracking-tight text-[#0D2532] whitespace-nowrap shrink-0"
+            >
+              <img
+                src="/pwa-192x192.png"
+                alt="Smiley Buddy icon"
+                className="w-8 h-8 rounded-xl object-cover shadow-sm border border-white/80"
+              />
+              <span>{displayName}</span>
+            </a>
+
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setTab(item.id)}
-                className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-                  tab === item.id
-                    ? 'border-[#0092AD] text-[#0D2532]'
-                    : 'border-transparent text-[#557484] hover:text-[#0D2532]'
+                onClick={() => setTab('shop')}
+                title="Open Shop & Daily Rewards"
+                className="inline-flex items-center gap-1 min-h-[36px] px-2.5 sm:px-3 rounded-xl bg-[#FFF8DB] border border-[#F2CE54] text-xs font-extrabold text-[#7D5700] hover:bg-[#FFEFB0] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Coins className="w-3.5 h-3.5 text-[#D99B00]" />
+                <span>{state.coins}</span>
+              </button>
+              <button
+                type="button"
+                onClick={togglePip}
+                aria-label={isPipActive ? 'Close floating mini window' : 'Pop out floating mini window'}
+                className={`inline-flex items-center gap-1 min-h-[36px] px-2.5 sm:px-3 rounded-xl border text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  isPipActive
+                    ? 'bg-[#E6F8F0] border-[#118C5F] text-[#0D6B48]'
+                    : 'bg-white border-[#CFE0EA] text-[#0D2532] hover:border-[#0092AD]'
                 }`}
               >
-                {item.label}
+                <PictureInPicture2 className={`w-4 h-4 ${isPipActive ? 'text-[#118C5F]' : 'text-[#0092AD]'}`} />
+                <span className="hidden sm:inline">{isPipActive ? 'Floating' : 'Float'}</span>
               </button>
-            ))}
-          </nav>
-
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setTab('shop')}
-              title="Open Shop & Daily Rewards"
-              className="hidden sm:inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl bg-[#FFF8DB] border-2 border-[#F2CE54] text-xs font-extrabold text-[#7D5700] hover:bg-[#FFEFB0] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Coins className="w-3.5 h-3.5 text-[#D99B00]" />
-              <span>{state.coins}</span>
-            </button>
-            <button
-              type="button"
-              onClick={togglePip}
-              aria-label={isPipActive ? 'Close floating mini window' : 'Pop out floating mini window'}
-              className={`inline-flex items-center gap-1.5 min-h-[38px] sm:min-h-[40px] px-3 rounded-xl border-2 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                isPipActive
-                  ? 'bg-[#E6F8F0] border-[#118C5F] text-[#0D6B48]'
-                  : 'bg-white border-[#CFE0EA] text-[#0D2532] hover:border-[#0092AD]'
-              }`}
-            >
-              <PictureInPicture2 className={`w-4 h-4 ${isPipActive ? 'text-[#118C5F]' : 'text-[#0092AD]'}`} />
-              <span>{isPipActive ? 'Floating' : 'Float'}</span>
-            </button>
-            <PWAInstallButton compact />
-            <button
-              type="button"
-              onClick={() => handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})}
-              className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-white border-2 border-[#CFE0EA] text-xs font-bold text-[#0D2532] hover:border-[#0092AD] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              {state.voiceSettings.autoSpeak ? (
-                <>
-                  <Volume2 className="w-4 h-4 text-[#0092AD]" />
-                  <span>Voice On</span>
-                </>
-              ) : (
-                <>
-                  <VolumeX className="w-4 h-4 text-[#688695]" />
-                  <span>Muted</span>
-                </>
-              )}
-            </button>
+              <PWAInstallButton compact />
+              <button
+                type="button"
+                onClick={() => handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})}
+                aria-label={state.voiceSettings.autoSpeak ? 'Mute voice' : 'Unmute voice'}
+                className="inline-flex items-center gap-1 min-h-[36px] px-2.5 sm:px-3 rounded-xl bg-white border border-[#CFE0EA] text-xs font-bold text-[#0D2532] hover:border-[#0092AD] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {state.voiceSettings.autoSpeak ? (
+                  <>
+                    <Volume2 className="w-4 h-4 text-[#0092AD]" />
+                    <span className="hidden sm:inline">Voice On</span>
+                  </>
+                ) : (
+                  <>
+                    <VolumeX className="w-4 h-4 text-[#688695]" />
+                    <span className="hidden sm:inline">Muted</span>
+                  </>
+                )}
+              </button>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
+      )}
 
       {/* Main Content */}
-      <main className="relative z-10 flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-5 sm:pt-8 pb-24 md:pb-8 flex flex-col">
-        {notice && (
-          <div className="mb-4 px-4 py-3 rounded-2xl bg-white/90 border border-[#B5DCEF] text-sm font-semibold text-[#005F73] shadow-sm">
+      <main
+        className={
+          isPlayTab
+            ? `relative z-10 flex-1 max-w-7xl w-full mx-auto ${
+                playFullscreen ? '' : 'px-3 sm:px-6 pt-4 pb-24'
+              } flex flex-col`
+            : 'relative z-10 flex-1 w-full pointer-events-none flex flex-col justify-end pb-20'
+        }
+      >
+        {notice && showChrome && (
+          <div className="pointer-events-auto fixed top-16 left-1/2 -translate-x-1/2 z-40 max-w-[92vw] sm:max-w-md px-4 py-2 rounded-2xl bg-white/95 border border-[#B5DCEF] text-xs sm:text-sm font-semibold text-[#005F73] shadow-md text-center">
             {notice}
           </div>
         )}
 
-        {tab === 'play' ? (
+        {isPlayTab ? (
           <div className="flex-1 w-full">
             <PlayroomPanel
               buddyName={displayName}
               buddyColor={state.buddyColor}
               equippedHat={state.equippedHat}
               themeId={state.equippedTheme}
+              playerAvatar={state.playerAvatar}
               coins={state.coins}
               sfxEnabled={state.voiceSettings.sfxEnabled}
               latestLine={latestSmileyLine}
@@ -1685,6 +1841,7 @@ export default function App() {
               isTranscribing={isTranscribing}
               isThinking={isThinking}
               isSpeaking={isSpeaking}
+              onChangePlayerAvatar={handleChangePlayerAvatar}
               onToggleListen={handleToggleListen}
               onToggleSfx={() =>
                 handleUpdateVoice({sfxEnabled: !state.voiceSettings.sfxEnabled})
@@ -1696,84 +1853,105 @@ export default function App() {
               onHandleReady={(h) => {
                 playroomHandleRef.current = h;
               }}
+              onFullscreenChange={setPlayFullscreen}
             />
           </div>
-        ) : (
-        <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-start">
-          {/* Smiley center stage */}
-          <section
-            className={`lg:col-span-6 xl:col-span-7 flex flex-col items-center justify-center lg:sticky lg:top-24 ${
-              tab !== 'hangout' ? 'hidden lg:flex' : 'flex'
-            }`}
-          >
-            <SmileyStage
-              expression={state.currentExpression}
-              moodLabel={state.currentMood}
-              currentActivity={state.currentActivity}
-              isSpeaking={isSpeaking}
-              isThinking={isThinking}
-              isListening={isListening}
-              audioLevel={audioLevel}
-              latestLine={latestSmileyLine}
-              activeMediaMode={mediaMode}
-              activePreviewStream={streamRef.current}
-              onPoke={handlePoke}
-              onStopSpeaking={() => {
-                stopAllSpeech(setAudioLevel);
-                setIsSpeaking(false);
-              }}
-              onOpenScreen={() => setTab('screen')}
-              isPipActive={isPipActive}
-              onTogglePip={togglePip}
-              buddyName={displayName}
-              buddyColor={state.buddyColor}
-              equippedHat={state.equippedHat}
-            />
-
-            {tab === 'hangout' && (
-              <div className="mt-5 w-full max-w-xl hidden lg:block">
-                <VoiceControls
-                  disabled={isThinking}
-                  isListening={isListening}
-                  isTranscribing={isTranscribing}
-                  autoSpeak={state.voiceSettings.autoSpeak}
-                  handsFreeOn={handsFreeOn}
-                  liveTranscript={liveTranscript}
-                  capabilities={capabilities}
-                  onSendText={handleSendText}
-                  onToggleListen={handleToggleListen}
-                  onToggleHandsFree={handleToggleHandsFree}
-                  onToggleAutoSpeak={() =>
-                    handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})
-                  }
-                />
+        ) : tab === 'hangout' ? (
+          <div className="w-full max-w-2xl mx-auto px-3 sm:px-5 pb-3 flex flex-col gap-2">
+            {/* Subtle caption so center infinite 3D world stays wide open for dragging & props */}
+            {(latestSmileyLine || activePropLabel) && !propsDrawerOpen && !chatDrawerOpen && (
+              <div className="pointer-events-none flex flex-col items-center gap-1.5">
+                {activePropLabel && (
+                  <div className="inline-flex items-center gap-1.5 rounded-xl bg-white/92 border border-[#B7DCEF] px-3 py-1 text-[11px] font-extrabold text-[#007B93] shadow-sm">
+                    <Sparkles className="w-3 h-3" />
+                    <span>Playing with {activePropLabel}</span>
+                  </div>
+                )}
+                <div className="rounded-2xl bg-white/90 border border-[#DCE8F0] px-4 py-2 shadow-sm max-w-[92%] sm:max-w-lg text-center">
+                  <p className="text-xs sm:text-sm font-bold text-[#0D2532] line-clamp-2">
+                    {latestSmileyLine}
+                  </p>
+                </div>
               </div>
             )}
-          </section>
 
-          {/* Right companion panel */}
-          <section className="lg:col-span-6 xl:col-span-5 w-full">
-            {tab === 'hangout' && (
-              <div className="flex flex-col">
-                <div className="lg:hidden mb-6">
-                  <VoiceControls
-                    disabled={isThinking}
-                    isListening={isListening}
-                    isTranscribing={isTranscribing}
-                    autoSpeak={state.voiceSettings.autoSpeak}
-                    handsFreeOn={handsFreeOn}
-                    liveTranscript={liveTranscript}
-                    capabilities={capabilities}
-                    onSendText={handleSendText}
-                    onToggleListen={handleToggleListen}
-                    onToggleHandsFree={handleToggleHandsFree}
-                    onToggleAutoSpeak={() =>
-                      handleUpdateVoice({autoSpeak: !state.voiceSettings.autoSpeak})
-                    }
-                  />
+            {/* Collapsible 32-Prop Library Drawer */}
+            {propsDrawerOpen && (
+              <div className="pointer-events-auto rounded-3xl bg-white/96 border border-[#CFE0EA] shadow-xl p-3.5 sm:p-4 max-h-[46dvh] flex flex-col">
+                <div className="flex items-center justify-between gap-2 mb-2.5">
+                  <div>
+                    <h2 className="font-display text-sm sm:text-base font-extrabold text-[#0D2532]">
+                      Prop Box ({PROP_LIBRARY.length} 3D Toys)
+                    </h2>
+                    <p className="text-[11px] text-[#5B7888]">
+                      Tap any object and {displayName} plays with it right in space!
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPropsDrawerOpen(false)}
+                    aria-label="Close props drawer"
+                    className="w-8 h-8 rounded-xl flex items-center justify-center text-[#5B7888] hover:bg-[#EDF5FA] cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
                 </div>
 
-                <div className="lg:max-h-[calc(100dvh-10rem)] lg:overflow-y-auto lg:pr-2 clean-scroll">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-2 clean-scroll">
+                  {(['all', 'think', 'play', 'cozy', 'adventure'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setPropCategory(cat)}
+                      className={`shrink-0 px-3 py-1 rounded-xl text-xs font-bold capitalize border cursor-pointer ${
+                        propCategory === cat
+                          ? 'bg-[#0092AD] border-[#0092AD] text-white'
+                          : 'bg-[#F4F9FC] border-[#DCE8F0] text-[#3C5C6C] hover:bg-white'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 overflow-y-auto pr-1 clean-scroll">
+                  {filteredProps.map((prop) => (
+                    <button
+                      key={prop.id}
+                      type="button"
+                      onClick={() => handleTriggerProp(prop.id)}
+                      className="text-left rounded-2xl bg-[#F4F9FC] hover:bg-[#E4F4FC] active:scale-[0.98] border border-[#DCE8F0] hover:border-[#8DCDE5] px-3 py-2.5 transition-all cursor-pointer"
+                    >
+                      <div className="text-xs font-extrabold text-[#0D2532] truncate">
+                        {prop.label}
+                      </div>
+                      <div className="text-[10px] font-semibold text-[#5E7C8B] capitalize">
+                        {prop.glbUrl ? '3D Model' : 'Special Toy'} · {prop.category}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Expandable Chat History Drawer */}
+            {chatDrawerOpen && (
+              <div className="pointer-events-auto rounded-3xl bg-white/96 border border-[#CFE0EA] shadow-xl p-3.5 sm:p-4 max-h-[48dvh] flex flex-col">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="font-display text-sm sm:text-base font-extrabold text-[#0D2532]">
+                    Chat History
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setChatDrawerOpen(false)}
+                    aria-label="Hide chat history"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold text-[#5B7888] hover:bg-[#EDF5FA] cursor-pointer"
+                  >
+                    <ChevronDown className="w-4 h-4" />
+                    <span>Hide</span>
+                  </button>
+                </div>
+                <div className="overflow-y-auto pr-1 clean-scroll">
                   <ChatFeed
                     messages={state.messages}
                     isThinking={isThinking}
@@ -1785,8 +1963,112 @@ export default function App() {
               </div>
             )}
 
-            {tab === 'shop' && (
-              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+            {/* Live voice feedback row */}
+            {(isListening || isTranscribing) && (
+              <div className="pointer-events-none mx-auto px-4 py-1.5 rounded-2xl bg-[#E3F6FA] border border-[#9AD2EA] text-xs font-bold text-[#005F73] shadow-sm text-center">
+                {isTranscribing
+                  ? 'Got it! Thinking super fast...'
+                  : liveTranscript
+                    ? `"${liveTranscript}"`
+                    : 'Go ahead, I’m listening!'}
+              </div>
+            )}
+
+            {/* Compact Floating Free-Form Talk Bar (NO premade prompt clutter!) */}
+            <div className="pointer-events-auto rounded-3xl bg-white/95 border border-[#CFE0EA] shadow-lg p-2 sm:p-2.5">
+              <div className="flex items-center gap-1.5 sm:gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleListen}
+                  disabled={!canUseMic || isTranscribing}
+                  aria-label={isListening ? 'Stop listening' : `Talk to ${displayName}`}
+                  className={`shrink-0 w-11 h-11 rounded-2xl flex items-center justify-center transition-colors cursor-pointer disabled:opacity-45 ${
+                    isListening
+                      ? 'bg-[#DC2626] text-white'
+                      : 'bg-[#0092AD] hover:bg-[#00778E] text-white'
+                  }`}
+                >
+                  {isListening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                </button>
+
+                {canUseMic && (
+                  <button
+                    type="button"
+                    onClick={handleToggleHandsFree}
+                    title={handsFreeOn ? 'Turn off hands-free voice mode' : 'Keep voice always on'}
+                    aria-label={handsFreeOn ? 'Turn off hands-free voice mode' : 'Keep voice always on'}
+                    className={`shrink-0 w-10 h-11 rounded-2xl flex items-center justify-center border transition-colors cursor-pointer ${
+                      handsFreeOn
+                        ? 'bg-[#E6F8F0] border-[#118C5F] text-[#0D6B48]'
+                        : 'bg-[#F4F9FC] border-[#DCE8F0] text-[#4B6B7A] hover:border-[#0092AD]'
+                    }`}
+                  >
+                    <Radio className="w-4 h-4" />
+                  </button>
+                )}
+
+                <form onSubmit={handleSubmitDock} className="flex-1 min-w-0 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    disabled={isThinking}
+                    placeholder={`Say anything to ${displayName}...`}
+                    className="flex-1 min-w-0 h-11 rounded-2xl bg-[#F4F9FC] border border-[#DCE8F0] px-3.5 text-sm text-[#0D2532] placeholder:text-[#6B8796] focus:outline-none focus:border-[#0092AD] disabled:opacity-60"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isThinking || !draft.trim()}
+                    aria-label="Send message"
+                    className="shrink-0 w-11 h-11 rounded-2xl flex items-center justify-center bg-[#0D2532] hover:bg-[#193B4E] disabled:opacity-35 text-white cursor-pointer active:scale-95"
+                  >
+                    <Send className="w-4 h-4" />
+                  </button>
+                </form>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPropsDrawerOpen((v) => !v);
+                    setChatDrawerOpen(false);
+                  }}
+                  aria-label="Open props box"
+                  title="32 interactive 3D props"
+                  className={`shrink-0 h-11 px-2.5 sm:px-3 rounded-2xl border inline-flex items-center gap-1 text-xs font-extrabold cursor-pointer transition-colors ${
+                    propsDrawerOpen
+                      ? 'bg-[#FFF3CC] border-[#EBC448] text-[#6A4800]'
+                      : 'bg-[#F4F9FC] border-[#DCE8F0] text-[#355A6B] hover:border-[#0092AD]'
+                  }`}
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span className="hidden sm:inline">Props</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatDrawerOpen((v) => !v);
+                    setPropsDrawerOpen(false);
+                  }}
+                  aria-label="Open chat history"
+                  title="Chat history"
+                  className={`shrink-0 h-11 px-2.5 sm:px-3 rounded-2xl border inline-flex items-center gap-1 text-xs font-extrabold cursor-pointer transition-colors ${
+                    chatDrawerOpen
+                      ? 'bg-[#E3F6FA] border-[#0092AD] text-[#005F73]'
+                      : 'bg-[#F4F9FC] border-[#DCE8F0] text-[#355A6B] hover:border-[#0092AD]'
+                  }`}
+                >
+                  <MessageSquareText className="w-4 h-4" />
+                  <span className="hidden sm:inline">Chat</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Floating side drawer on desktop so Smiley stays visible & draggable on the left! */
+          <div className="pointer-events-auto w-full max-w-xl mx-auto lg:mx-0 lg:ml-auto lg:mr-6 px-3 sm:px-5 pt-4 pb-3 flex flex-col justify-end lg:justify-start">
+            <div className="bg-white/95 rounded-3xl p-4 sm:p-6 border border-[#DCE8F0] shadow-xl max-h-[calc(100dvh-9.5rem)] overflow-y-auto clean-scroll">
+              {tab === 'shop' && (
                 <ShopPanel
                   state={state}
                   onSaveBuddyName={handleSaveBuddyName}
@@ -1797,6 +2079,7 @@ export default function App() {
                   onUnlockJoke={handleUnlockJoke}
                   onChatAboutObsession={(title) => {
                     const obs = getDailyObsession();
+                    setTab('hangout');
                     handleSendText(
                       `Let's talk about ${title}!`,
                       'chat',
@@ -1806,11 +2089,9 @@ export default function App() {
                   }}
                   onGoPlay={() => setTab('play')}
                 />
-              </div>
-            )}
+              )}
 
-            {tab === 'screen' && (
-              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+              {tab === 'screen' && (
                 <ScreenPanel
                   capabilities={capabilities}
                   mediaMode={mediaMode}
@@ -1832,11 +2113,9 @@ export default function App() {
                   onChangeMovieSensitivity={setMovieSensitivity}
                   onAskAboutHistory={handleAskAboutScreens}
                 />
-              </div>
-            )}
+              )}
 
-            {tab === 'memory' && (
-              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+              {tab === 'memory' && (
                 <MemoryPanel
                   state={state}
                   onAddActivity={handleAddActivity}
@@ -1844,11 +2123,9 @@ export default function App() {
                   onExport={() => exportMemoryJson(state)}
                   onClearMemory={handleClearMemory}
                 />
-              </div>
-            )}
+              )}
 
-            {tab === 'device' && (
-              <div className="bg-white rounded-3xl p-5 sm:p-6 border border-[#DCE8F0]">
+              {tab === 'device' && (
                 <DeviceGuidePanel
                   user={user}
                   capabilities={capabilities}
@@ -1859,7 +2136,7 @@ export default function App() {
                   onTestVoice={() =>
                     speakReply(
                       user.age <= 6
-                        ? `Hiii ${user.username}! Yay, my silly voice works!`
+                        ? `Hiii ${user.username}! Yay, my silly ${state.voiceSettings.voiceMode} voice works!`
                         : `Yo ${user.username}! Chief of Vibes reporting in—wanna hang out or start some goofy chaos?`,
                       'excited',
                       user.age <= 6
@@ -1870,41 +2147,50 @@ export default function App() {
                     )
                   }
                 />
-              </div>
-            )}
-          </section>
-        </div>
+              )}
+            </div>
+          </div>
         )}
       </main>
 
-      {/* Big friendly mobile bottom tab bar */}
-      <nav
-        aria-label="Primary navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-[#DCE8F0] pb-safe"
-      >
-        <div className="grid grid-cols-6 h-16">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] text-[10px] font-bold transition-colors cursor-pointer ${
-                  active ? 'text-[#00859E]' : 'text-[#5C7A89]'
-                }`}
-              >
-                <Icon className={`w-5 h-5 ${active ? 'stroke-[2.5]' : 'stroke-[2]'}`} />
-                <span className="truncate max-w-full px-0.5">{item.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Bottom Icon Navigation Bar — shown on BOTH mobile & desktop, hidden in Playroom fullscreen */}
+      {showChrome && (
+        <nav
+          aria-label="Primary navigation"
+          className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 border-t border-[#DCE8F0] pb-safe shadow-[0_-2px_12px_rgba(13,37,50,0.06)]"
+        >
+          <div className="max-w-2xl mx-auto grid grid-cols-6 h-16 px-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setTab(item.id);
+                    if (item.id !== 'hangout') {
+                      setPropsDrawerOpen(false);
+                      setChatDrawerOpen(false);
+                    }
+                  }}
+                  className={`flex flex-col items-center justify-center gap-0.5 min-h-[48px] rounded-2xl my-1 text-[10px] sm:text-xs font-bold transition-colors cursor-pointer ${
+                    active
+                      ? 'text-[#00859E] bg-[#E8F6FB]'
+                      : 'text-[#5C7A89] hover:text-[#0D2532]'
+                  }`}
+                >
+                  <Icon className={`w-5 h-5 ${active ? 'stroke-[2.5]' : 'stroke-[2]'}`} />
+                  <span className="truncate max-w-full px-0.5">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+      )}
 
       {!isOnline && (
-        <div className="fixed bottom-20 md:bottom-5 left-4 z-50 inline-flex items-center gap-2 rounded-xl bg-[#B4690E] px-3.5 py-2 text-xs font-semibold text-white shadow-lg">
+        <div className="fixed bottom-20 left-4 z-50 inline-flex items-center gap-2 rounded-xl bg-[#B4690E] px-3.5 py-2 text-xs font-semibold text-white shadow-lg">
           <WifiOff className="w-3.5 h-3.5" />
           <span>Offline right now</span>
         </div>

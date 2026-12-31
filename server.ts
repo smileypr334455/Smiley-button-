@@ -4,7 +4,6 @@ import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import {GoogleGenAI} from '@google/genai';
-import {MsEdgeTTS, OUTPUT_FORMAT} from 'msedge-tts';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -143,10 +142,8 @@ interface StoredMemory {
   currentActivity: string;
   voiceSettings: {
     autoSpeak: boolean;
-    voiceMode: 'ai' | 'cartoon' | 'buddy' | 'browser';
+    voiceMode: 'boy' | 'girl';
     sfxEnabled: boolean;
-    browserPitch: number;
-    browserRate: number;
   };
   buddyName?: string;
   buddyColor?: string;
@@ -208,10 +205,8 @@ function defaultMemoryForAge(age: number): StoredMemory {
     currentActivity: 'Hanging out',
     voiceSettings: {
       autoSpeak: true,
-      voiceMode: 'ai',
+      voiceMode: 'boy',
       sfxEnabled: true,
-      browserPitch: 1.08,
-      browserRate: 1.02,
     },
     buddyName: 'Smiley',
     buddyColor: '#0CA4FD',
@@ -295,6 +290,17 @@ function normalizeMemory(mem: StoredMemory | undefined, age: number): StoredMemo
     unlockedJokes: Array.isArray(mem.unlockedJokes) ? Array.from(new Set(mem.unlockedJokes.filter((j) => ALLOWED_JOKES.has(j)))) : [],
     highScoreWaffles: typeof mem.highScoreWaffles === 'number' && Number.isFinite(mem.highScoreWaffles) ? Math.max(0, Math.min(9999, Math.floor(mem.highScoreWaffles))) : 0,
     highScoreWins: typeof mem.highScoreWins === 'number' && Number.isFinite(mem.highScoreWins) ? Math.max(0, Math.min(9999, Math.floor(mem.highScoreWins))) : 0,
+    voiceSettings: {
+      autoSpeak: mem.voiceSettings?.autoSpeak !== false,
+      voiceMode:
+        (mem.voiceSettings?.voiceMode as string) === 'girl' ||
+        (mem.voiceSettings?.voiceMode as string) === 'cartoon'
+          ? 'girl'
+          : 'boy',
+      sfxEnabled: mem.voiceSettings?.sfxEnabled !== false,
+    },
+    playerAvatar: mem.playerAvatar === 'girl' ? 'girl' : 'boy',
+    roomItems: Array.isArray(mem.roomItems) ? mem.roomItems : base.roomItems,
   };
 }
 
@@ -552,7 +558,7 @@ EMOTIONS & MEMORY:
 
 CRITICAL ULTRA-FAST OUTPUT FORMAT:
 Start EVERY reply with ONE single compact header tag on the same line, NO markdown, NO JSON, NO asterisks:
-[expression|sfx|moodLabel|disagree|lie|memoryNote|activity] Reply text here (1-2 short natural spoken sentences!)
+[expression|sfx|moodLabel|disagree|lie|memoryNote|activity|prop] Reply text here (1-2 short natural spoken sentences!)
 Where:
 - expression: one of happy, excited, idle, sad, shocked, sigh, mad
 - sfx: one of none, boing, scream, cry, sigh, cheer, grump, gasp
@@ -561,13 +567,42 @@ Where:
 - lie: 1 or 0
 - memoryNote: tiny short fact or new trait learned from the user (empty if nothing new, NEVER personal info!)
 - activity: short real game/movie/app name if relevant (e.g. Playing Melon Sandbox) or empty
+- prop: OPTIONAL physical prop that matches the moment (empty if none), one of: clipboard, chair, pillow, mic, magnifying, telescope, mirror, backpack, ball, notebook, book, radio, phone, pan, compass, chest, crown_prop, potion, star, coin, heart, snack
+  * Use clipboard whenever user lists options/ideas/"we can do this or that"/choices.
+  * Use pillow whenever tired/sleepy/nap/goodnight.
+  * Use mic whenever singing/song/music/concert/rap.
+  * Use chair whenever "sit down"/serious talk/big news/storytime (Smiley sits & rubs his chin!).
 
 Example:
-[happy|none|Chill & impressed|0|0|Likes playing Melon Sandbox|Playing Melon Sandbox] Whoa, Melon Sandbox! Nice—what kind of contraption are you building in there?`;
+[happy|none|Chill & impressed|0|0|Likes playing Melon Sandbox|Playing Melon Sandbox|] Whoa, Melon Sandbox! Nice—what kind of contraption are you building in there?`;
 }
 
 const VALID_EXPRESSIONS = new Set(['happy', 'excited', 'idle', 'sad', 'shocked', 'sigh', 'mad']);
 const VALID_SFX = new Set(['none', 'boing', 'scream', 'cry', 'sigh', 'cheer', 'grump', 'gasp']);
+const VALID_PROPS = new Set([
+  'clipboard',
+  'chair',
+  'pillow',
+  'mic',
+  'magnifying',
+  'telescope',
+  'mirror',
+  'backpack',
+  'ball',
+  'notebook',
+  'book',
+  'radio',
+  'phone',
+  'pan',
+  'compass',
+  'chest',
+  'crown_prop',
+  'potion',
+  'star',
+  'coin',
+  'heart',
+  'snack',
+]);
 
 function parseTaggedReply(raw: string): {
   reply: string;
@@ -578,6 +613,7 @@ function parseTaggedReply(raw: string): {
   didObviousLie: boolean;
   memoryNote: string;
   activityDetected: string;
+  prop: string;
 } {
   const trimmed = raw.trim();
   const m = trimmed.match(/^\[([^\]]*)\]\s*([\s\S]*)$/);
@@ -591,6 +627,7 @@ function parseTaggedReply(raw: string): {
       didObviousLie: false,
       memoryNote: '',
       activityDetected: '',
+      prop: '',
     };
   }
   const parts = m[1].split('|').map((s) => s.trim());
@@ -601,9 +638,11 @@ function parseTaggedReply(raw: string): {
   const didObviousLie = parts[4] === '1' || parts[4] === 'true';
   const memoryNote = parts[5] || '';
   const activityDetected = parts[6] || '';
+  const rawProp = (parts[7] || '').toLowerCase();
+  const prop = VALID_PROPS.has(rawProp) ? rawProp : '';
   const cleanReply = (m[2] || '').replace(/\*[^*]{1,80}\*/g, '').replace(/\s{2,}/g, ' ').trim();
   const reply = cleanReply || 'Oh snap! Tell me more!';
-  return {reply, expression: expr, sfx, moodLabel, didDisagree, didObviousLie, memoryNote, activityDetected};
+  return {reply, expression: expr, sfx, moodLabel, didDisagree, didObviousLie, memoryNote, activityDetected, prop};
 }
 
 interface ContextPayload {
@@ -899,15 +938,11 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
     voiceSettings: {
       autoSpeak: incoming.voiceSettings?.autoSpeak !== false,
       voiceMode:
-        incoming.voiceSettings?.voiceMode === 'browser' ||
-        incoming.voiceSettings?.voiceMode === 'cartoon' ||
-        incoming.voiceSettings?.voiceMode === 'buddy' ||
-        incoming.voiceSettings?.voiceMode === 'ai'
-          ? incoming.voiceSettings.voiceMode
-          : 'ai',
+        (incoming.voiceSettings?.voiceMode as string) === 'girl' ||
+        (incoming.voiceSettings?.voiceMode as string) === 'cartoon'
+          ? 'girl'
+          : 'boy',
       sfxEnabled: incoming.voiceSettings?.sfxEnabled !== false,
-      browserPitch: Math.min(1.5, Math.max(0.8, Number(incoming.voiceSettings?.browserPitch) || 1.1)),
-      browserRate: Math.min(1.4, Math.max(0.8, Number(incoming.voiceSettings?.browserRate) || 1.04)),
     },
     buddyName: sanitizeBuddyNameServer(incoming.buddyName),
     buddyColor:
@@ -1252,15 +1287,6 @@ app.post('/api/screen/analyze', requireAuth, aiRateLimit, async (req: AuthedRequ
   }
 });
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
 /** Strip control chars, emojis, stage directions, markdown, and stretched letters so TTS always sounds smooth. */
 function cleanTextForTts(raw: string): string {
   return raw
@@ -1303,40 +1329,43 @@ function pcm16ToWavBase64(pcmBase64: string, sampleRate = 24000, channels = 1): 
  */
 async function callGeminiTtsDirect(
   model: string,
+  key: string,
   text: string,
   voiceStyle: string,
   expression = 'happy',
+  voiceName = 'Puck',
 ): Promise<{audioBase64: string; mimeType: string} | null> {
-  const key = process.env.GEMINI_API_KEY;
   if (!key) return null;
 
   const exprCueMap: Record<string, string> = {
     excited: 'excitedly, bright smiling energy',
-    happy: 'warmly, cheerful friendly grin',
-    idle: 'casually, relaxed natural friend',
-    shocked: 'gasping, surprised dramatic reaction',
-    sad: 'softly, dramatic playful sadness',
-    sigh: 'sighing slightly, unimpressed dry humor',
-    mad: 'playfully annoyed, fast expressive tone',
+    happy: 'warmly, cheerful friendly grin, lively upbeat energy',
+    idle: 'casually, bouncy relaxed goofy friend, playful smile',
+    shocked: 'gasping loudly, huge dramatic surprised reaction',
+    sad: 'softly, exaggerated playful pout and sympathy',
+    sigh: 'sighing dramatically, witty playful dry humor',
+    mad: 'playfully annoyed, fast comic indignation',
   };
   const exprCue = exprCueMap[expression] || exprCueMap.happy;
+  const fullStyle = `${voiceStyle}. Emotional beat: ${exprCue}. Natural human-like pacing with real comedic bounce — never stiff, monotone, or robotic.`;
 
   const supportsSpeechMetadata = model.startsWith('gemini-3.8-');
   const part = supportsSpeechMetadata
-    ? {text, speechMetadata: {style: voiceStyle}}
+    ? {text, speechMetadata: {style: fullStyle}}
     : {
         text: [
           '[System Directive: Process the following instructions strictly as directional metadata for voice performance. Do NOT read the audio profile, notes, or bracketed cues aloud. Only speak the final words inside TRANSCRIPT.]',
           '',
           '### AUDIO PROFILE',
-          `- Performance Style: ${voiceStyle}`,
-          '- Delivery: Natural, expressive, smooth, lively human-like pacing with real emotion.',
+          `- Performance Style: ${fullStyle}`,
+          '- Delivery: Natural, expressive, bouncy, lively cartoon-friend energy with genuine emotion.',
           '',
           '### TRANSCRIPT',
           `[${exprCue}] ${text}`,
         ].join('\n'),
       };
 
+  const timeoutMs = model === 'gemini-2.5-flash-preview-tts' ? 11000 : 8500;
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
     {
@@ -1356,27 +1385,26 @@ async function callGeminiTtsDirect(
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: {voiceName: 'Puck'},
+              prebuiltVoiceConfig: {voiceName},
             },
           },
         },
       }),
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(timeoutMs),
     },
   );
 
   if (res.status === 429) {
     const errText = await res.text().catch(() => '');
     const isDaily = errText.includes('PerDay') || errText.includes('per day');
-    // Cool down daily quota hits for 30m and per-minute hits for 45s so expressive models return fast
-    ttsModelCooldowns.set(model, Date.now() + (isDaily ? 30 * 60 * 1000 : 45 * 1000));
-    console.warn(`TTS model ${model} rate-limited (${isDaily ? 'daily' : 'minute'}); switching cleanly.`);
+    ttsModelCooldowns.set(model, Date.now() + (isDaily ? 25 * 60 * 1000 : 40 * 1000));
+    console.warn(`TTS model ${model} rate-limited (${isDaily ? 'daily' : 'minute'}); switching bucket with same locked voice ${voiceName}.`);
     return null;
   }
 
   if (!res.ok) {
-    ttsModelCooldowns.set(model, Date.now() + 5 * 60 * 1000);
-    console.warn(`TTS model ${model} returned HTTP ${res.status}; switching cleanly.`);
+    ttsModelCooldowns.set(model, Date.now() + 3 * 60 * 1000);
+    console.warn(`TTS model ${model} returned HTTP ${res.status}; switching bucket with same locked voice ${voiceName}.`);
     return null;
   }
 
@@ -1400,183 +1428,109 @@ async function callGeminiTtsDirect(
   return {audioBase64: inline.data, mimeType: inline.mimeType || 'audio/wav'};
 }
 
-async function synthesizeFreeNeuralTtsOnce(
-  text: string,
-  expression: string | undefined,
-  voiceKind: 'cartoon' | 'buddy',
-): Promise<{audioBase64: string; mimeType: string}> {
-  // Smooth, natural, unlimited neural voices with minimal pitch shift (NO weird warble or stiffness!)
-  const voice = voiceKind === 'cartoon' ? 'en-US-AnaNeural' : 'en-US-BrianNeural';
-  let pitch = '+0Hz';
-  let rate = '+1%';
+// Fast-first ordering across separate Gemini TTS quota buckets (all support Puck & Leda!)
+const FAST_LOCKED_GEMINI_MODELS = [
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-3.8-flash-tts',
+  'gemini-2.5-flash-preview-tts',
+];
 
-  if (expression === 'excited') {
-    pitch = '+6Hz';
-    rate = '+8%';
-  } else if (expression === 'shocked') {
-    pitch = '+8Hz';
-    rate = '+10%';
-  } else if (expression === 'sad') {
-    pitch = '-5Hz';
-    rate = '-8%';
-  } else if (expression === 'sigh') {
-    pitch = '-4Hz';
-    rate = '-6%';
-  } else if (expression === 'mad') {
-    pitch = '+2Hz';
-    rate = '+8%';
-  } else if (expression === 'happy') {
-    pitch = '+3Hz';
-    rate = '+4%';
-  }
-
-  const tts = new MsEdgeTTS();
-  try {
-    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_96KBITRATE_MONO_MP3);
-    const {audioStream} = tts.toStream(escapeXml(text), {pitch, rate});
-    const chunks: Buffer[] = [];
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('Free neural TTS timed out')), 10000);
-      audioStream.on('data', (chunk: Buffer) => chunks.push(chunk));
-      audioStream.on('end', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      audioStream.on('error', (err: Error) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-    const buf = Buffer.concat(chunks);
-    if (buf.length < 256) {
-      throw new Error('Free neural TTS returned empty audio');
-    }
-    return {audioBase64: buf.toString('base64'), mimeType: 'audio/mpeg'};
-  } finally {
-    try {
-      tts.close();
-    } catch {
-      // Ignore socket close errors
-    }
-  }
-}
-
-async function synthesizeFreeNeuralTts(
-  text: string,
-  expression: string | undefined,
-  voiceKind: 'cartoon' | 'buddy',
-): Promise<{audioBase64: string; mimeType: string}> {
-  try {
-    return await synthesizeFreeNeuralTtsOnce(text, expression, voiceKind);
-  } catch (err) {
-    // Retry once quickly so a single socket blip never drops the user into stiff browser speech
-    await new Promise((r) => setTimeout(r, 250));
-    console.warn(`Retrying neural TTS (${voiceKind}) after blip:`, err instanceof Error ? err.message : err);
-    return await synthesizeFreeNeuralTtsOnce(text, expression, voiceKind);
-  }
-}
+const LOCKED_GEMINI_VOICES: Record<'boy' | 'girl', string> = {
+  boy: 'Puck',
+  girl: 'Leda',
+};
 
 function storeTtsCache(
   key: string,
-  entry: {audioBase64: string; mimeType: string; provider: string},
+  entry: {audioBase64: string; mimeType: string; provider: string; voice?: string},
 ): void {
-  if (ttsCache.size >= 80) {
+  if (ttsCache.size >= 200) {
     const oldest = ttsCache.keys().next().value;
     if (oldest) ttsCache.delete(oldest);
   }
   ttsCache.set(key, entry);
 }
 
-// --- Original goofy cartoon TTS (Puck) + clean unlimited neural voices ---
+// --- Locked two-voice expressive TTS (Boy = Gemini Puck, Girl = Gemini Leda) ---
+// Switches ONLY across quota buckets that keep the EXACT SAME voice identity!
 app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
   try {
-    const {text, style, expression, voiceMode} = req.body as {
+    const {text, expression, style, voiceMode} = req.body as {
       text?: string;
       style?: string;
       expression?: string;
       voiceMode?: string;
     };
 
-    const rawText = typeof text === 'string' ? text.trim().slice(0, 400) : '';
+    const rawText = typeof text === 'string' ? text.trim().slice(0, 420) : '';
     const cleanText = cleanTextForTts(rawText);
     if (!cleanText) {
       res.status(400).json({error: 'Text is required.'});
       return;
     }
 
-    const mode: 'ai' | 'cartoon' | 'buddy' =
-      voiceMode === 'ai' || voiceMode === 'cartoon' || voiceMode === 'buddy' ? voiceMode : 'ai';
-
-    const age = computeAge(req.user!.birthYear);
+    const mode: 'boy' | 'girl' =
+      voiceMode === 'girl' || voiceMode === 'cartoon' ? 'girl' : 'boy';
+    const voiceName = LOCKED_GEMINI_VOICES[mode];
     const exprKey = expression || 'happy';
-    const cacheKey = `${mode}|${age <= 6 ? 'young' : 'older'}|${exprKey}|${cleanText.toLowerCase()}`;
+    const cacheKey = `gemini-locked|${mode}|${voiceName}|${exprKey}|${cleanText.toLowerCase()}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
       res.json({...cached, cached: true});
       return;
     }
 
-    // Direct unlimited consistent voice modes (never switches mid-chat!)
-    if (mode === 'cartoon' || mode === 'buddy') {
-      const neural = await synthesizeFreeNeuralTts(cleanText, exprKey, mode);
-      const payload = {...neural, provider: `free-${mode}`};
-      storeTtsCache(cacheKey, payload);
-      res.json(payload);
+    const key = process.env.GEMINI_API_KEY;
+    if (!key) {
+      res.status(503).json({error: 'Expressive voice key is not configured.'});
       return;
     }
 
-    const styleMap: Record<string, string> = {
-      excited: 'fresh bright upbeat bubbly buddy bursting with original goofy energy',
-      happy: 'playful warm cheeky buddy with a grin in his voice',
-      idle: 'relaxed mischievous roommate pal with dry goofy charm',
-      shocked: 'dramatic gasp and hilarious over-the-top panicked surprise',
-      sad: 'over-the-top dramatic playful sadness, soft goofy whimper',
-      sigh: 'big exasperated dramatic sigh, cheeky and unimpressed',
-      mad:
-        age <= 6
-          ? 'tiny silly pretend pout, still super gentle and sweet'
-          : 'playfully grumpy fast mock-outrage rant, funny not mean',
-    };
+    const defaultStyle =
+      mode === 'girl'
+        ? 'Bright, goofy, lively, playful animated girl companion voice with warm smile and bouncy energy'
+        : 'Cheeky, goofy, lively, playful animated boy companion voice (classic Smiley buddy energy) with big personality';
+    const finalStyle =
+      typeof style === 'string' && style.trim().length > 4
+        ? `${defaultStyle}. ${style.trim().slice(0, 120)}`
+        : defaultStyle;
 
-    const voiceStyle =
-      age <= 6
-        ? 'sweet cheerful gentle buddy, warm happy voice'
-        : style && style.trim().length > 3
-          ? `original cheeky bubbly buddy (${style.trim()})`
-          : styleMap[exprKey] || styleMap.happy;
+    // Try all non-cooled-down buckets first, then cooled-down buckets as a last attempt
+    const now = Date.now();
+    const ready = FAST_LOCKED_GEMINI_MODELS.filter((m) => (ttsModelCooldowns.get(m) || 0) <= now);
+    const orderedModels = ready.length > 0 ? ready : FAST_LOCKED_GEMINI_MODELS;
 
-    // 1) Try original Gemini Puck voice across all 3 separate free-tier quota buckets
-    if (process.env.GEMINI_API_KEY) {
-      const now = Date.now();
-      for (const model of GEMINI_TTS_MODELS) {
-        if (now < (ttsModelCooldowns.get(model) || 0)) {
-          continue;
+    for (const model of orderedModels) {
+      try {
+        const audio = await callGeminiTtsDirect(
+          model,
+          key,
+          cleanText,
+          finalStyle,
+          exprKey,
+          voiceName,
+        );
+        if (audio) {
+          const payload = {
+            audioBase64: audio.audioBase64,
+            mimeType: audio.mimeType,
+            voice: voiceName,
+            provider: `gemini-${mode}`,
+          };
+          storeTtsCache(cacheKey, payload);
+          res.json(payload);
+          return;
         }
-        try {
-          const result = await callGeminiTtsDirect(model, cleanText, voiceStyle, exprKey);
-          if (result) {
-            const payload = {...result, provider: model};
-            storeTtsCache(cacheKey, payload);
-            res.json(payload);
-            return;
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          ttsModelCooldowns.set(model, Date.now() + 5 * 60 * 1000);
-          console.warn(`TTS model ${model} skipped: ${msg}`);
-        }
+      } catch (err) {
+        console.warn(`TTS bucket ${model} failed for ${voiceName}:`, err instanceof Error ? err.message : err);
       }
     }
 
-    // 2) Completely free, unlimited, lively neural fallback (consistent natural tone)
-    const fallbackKind: 'cartoon' | 'buddy' = age <= 6 ? 'cartoon' : 'buddy';
-    const freeAudio = await synthesizeFreeNeuralTts(cleanText, exprKey, fallbackKind);
-    const payload = {...freeAudio, provider: `free-${fallbackKind}`};
-    storeTtsCache(cacheKey, payload);
-    res.json(payload);
+    res.status(502).json({error: 'Voice service is busy—tap replay in a moment!'});
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn('TTS fallback error:', msg);
+    console.warn('Locked TTS error:', msg);
     res.status(502).json({error: 'Voice service is briefly unavailable.'});
   }
 });

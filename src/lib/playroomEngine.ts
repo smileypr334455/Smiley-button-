@@ -32,6 +32,12 @@ export interface PlayroomSnapshot {
   nearbyAnimal: string | null;
   buddyDistance: number;
   itemsFound: number;
+  relicsCollected: number;
+  relicsTotal: number;
+  questLevel: number;
+  nearestRelicDist: number | null;
+  nearestRelicDir: string | null;
+  cratesBroken: number;
   statusLine: string;
   totalEntities: number;
 }
@@ -48,6 +54,7 @@ export interface WorldContext {
   groundItemsNearby: string[];
   recentEvent: string | null;
   buddyRefusedNote: string | null;
+  questProgress?: string;
 }
 
 export interface PlayroomOptions {
@@ -188,7 +195,40 @@ const _v2 = new THREE.Vector3();
 const _camDesired = new THREE.Vector3();
 const _camLook = new THREE.Vector3();
 const _xAxis = new THREE.Vector3(1, 0, 0);
+const _zAxis = new THREE.Vector3(0, 0, 1);
 const _q1 = new THREE.Quaternion();
+const _q2 = new THREE.Quaternion();
+const _qRootInv = new THREE.Quaternion();
+const _qParentChar = new THREE.Quaternion();
+const _qParentDelta = new THREE.Quaternion();
+const _qTargetChar = new THREE.Quaternion();
+const _eulPose = new THREE.Euler(0, 0, 0, 'YXZ');
+
+interface QuestRelic {
+  id: string;
+  mesh: THREE.Group;
+  star: THREE.Mesh;
+  ring: THREE.Mesh;
+  x: number;
+  z: number;
+  baseY: number;
+  phase: number;
+}
+
+interface LootCrate {
+  id: string;
+  mesh: THREE.Group;
+  x: number;
+  z: number;
+  y: number;
+}
+
+function getCompassDir(dx: number, dz: number): string {
+  const angle = Math.atan2(dx, -dz); // 0 = N (-Z), PI/2 = E (+X)
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round(angle / (Math.PI / 4));
+  return dirs[((idx % 8) + 8) % 8];
+}
 
 function createSeededRandom(seed: number) {
   let s = seed >>> 0;
@@ -868,7 +908,15 @@ export class PlayroomEngine {
   private playerModel: THREE.Group | null = null;
   private playerRightSocket = new THREE.Group();
   private playerLeftSocket = new THREE.Group();
-  private playerBoneRest = new Map<string, {bone: THREE.Object3D; restQuat: THREE.Quaternion}>();
+  private playerBoneRest = new Map<
+    string,
+    {
+      bone: THREE.Object3D;
+      restQuat: THREE.Quaternion;
+      restChar: THREE.Quaternion;
+      restParentChar: THREE.Quaternion;
+    }
+  >();
   private playerTemplates = new Map<PlayerAvatarKind, GLTF>();
   private buddy: SmileyRig;
   private fireLight: THREE.PointLight | null = null;
@@ -925,6 +973,12 @@ export class PlayroomEngine {
   private arrows: ArrowProjectile[] = [];
   private animals: WildlifeEntity[] = [];
   private colliders: SolidCollider[] = [];
+  private relics: QuestRelic[] = [];
+  private crates: LootCrate[] = [];
+  private questLevel = 1;
+  private relicsCollected = 0;
+  private relicsTotal = 5;
+  private cratesBroken = 0;
   private itemsFound = 0;
   private lastEvent: string | null = null;
   private loadProgress = 5;
@@ -1163,7 +1217,19 @@ export class PlayroomEngine {
     const loader = new GLTFLoader(manager);
     const loadOne = (url: string) =>
       new Promise<GLTF>((resolve, reject) => {
-        loader.load(url, resolve, undefined, reject);
+        const timer = window.setTimeout(() => reject(new Error(`Timeout loading ${url}`)), 15000);
+        loader.load(
+          url,
+          (gltf) => {
+            window.clearTimeout(timer);
+            resolve(gltf);
+          },
+          undefined,
+          (err) => {
+            window.clearTimeout(timer);
+            reject(err);
+          },
+        );
       });
 
     try {
@@ -1269,16 +1335,20 @@ export class PlayroomEngine {
         this.spawnAnimal(found.spec, found.gltf, sp.x, sp.z);
       }
 
+      // 5) Actual Gameplay Purpose: Golden Relic Hunt Quest + Smashable Treasure Crates!
+      this.spawnRelicWave();
+      this.spawnLootCrates();
+
       if (!this.isSoftwareGl) {
         this.renderer.compile(this.scene, this.camera);
       }
 
       this.isReady = true;
       this.loadProgress = 100;
-      this.statusLine = `Explore the forest with ${this.buddyName}! Grab a sword or bow!`;
+      this.statusLine = `Quest #${this.questLevel}: Follow the golden light beams to find all ${this.relicsTotal} relics!`;
       this.emitSnapshot();
       this.onReaction(
-        `Whoa, look at this forest! There's a sword by the fire and a bow by the tent—grab one or drop me one!`,
+        `OH! Quest time! There are ${this.relicsTotal} glowing Golden Relics hidden in the forest and treasure crates to smash—grab a sword or bow and follow the light beams!`,
         'excited',
         'cheer',
       );
@@ -1288,6 +1358,139 @@ export class PlayroomEngine {
       this.loadError = 'Could not load 3D forest assets. Refresh to retry.';
       this.statusLine = this.loadError;
       this.emitSnapshot();
+    }
+  }
+
+  private spawnRelicWave() {
+    for (const r of this.relics) this.scene.remove(r.mesh);
+    this.relics = [];
+    this.relicsCollected = 0;
+
+    // 5 spread-out scenic spots across the forest clearing & glades
+    const spots: Array<[number, number]> =
+      this.questLevel % 2 === 1
+        ? [
+            [14, -14],
+            [-18, -16],
+            [26, 8],
+            [-24, 18],
+            [2, -36],
+          ]
+        : [
+            [-16, -28],
+            [24, -24],
+            [-32, 4],
+            [16, 26],
+            [0, 34],
+          ];
+
+    const starMat = new THREE.MeshStandardMaterial({
+      color: '#FACC15',
+      emissive: '#F59E0B',
+      emissiveIntensity: 0.75,
+      metalness: 0.85,
+      roughness: 0.16,
+    });
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: '#FEF08A',
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+    });
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: '#FDE047',
+      transparent: true,
+      opacity: 0.22,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+
+    spots.forEach(([sx, sz], i) => {
+      const jitterX = sx + (Math.random() - 0.5) * 6;
+      const jitterZ = sz + (Math.random() - 0.5) * 6;
+      const g = new THREE.Group();
+      const gy = getTerrainHeight(jitterX, jitterZ);
+      const baseY = gy + 1.85;
+
+      const star = new THREE.Mesh(new THREE.OctahedronGeometry(0.68, 0), starMat);
+      g.add(star);
+
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.08, 10, 24), ringMat);
+      g.add(ring);
+
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.16, 0.62, 24, 10, 1, true),
+        beamMat,
+      );
+      beam.position.y = 11.2;
+      g.add(beam);
+
+      g.position.set(jitterX, baseY, jitterZ);
+      this.scene.add(g);
+      this.relics.push({
+        id: `relic_${this.idCounter++}`,
+        mesh: g,
+        star,
+        ring,
+        x: jitterX,
+        z: jitterZ,
+        baseY,
+        phase: i * 1.25,
+      });
+    });
+    this.relicsTotal = this.relics.length;
+  }
+
+  private spawnLootCrates() {
+    for (const c of this.crates) this.scene.remove(c.mesh);
+    this.crates = [];
+
+    const spots: Array<[number, number]> = [
+      [8.5, -5.5],
+      [-9.5, 8.2],
+      [19, -9],
+      [-14, -22],
+      [6, 19],
+      [-26, -12],
+    ];
+    const woodMat = new THREE.MeshStandardMaterial({color: '#B45309', roughness: 0.78});
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: '#FACC15',
+      metalness: 0.75,
+      roughness: 0.28,
+    });
+
+    for (const [cx, cz] of spots) {
+      const g = new THREE.Group();
+      const box = new THREE.Mesh(new THREE.BoxGeometry(1.3, 1.3, 1.3), woodMat);
+      box.castShadow = !this.isSoftwareGl;
+      box.receiveShadow = true;
+      const bandH = new THREE.Mesh(new THREE.BoxGeometry(1.38, 0.16, 1.38), trimMat);
+      const bandV = new THREE.Mesh(new THREE.BoxGeometry(1.38, 1.38, 0.16), trimMat);
+      g.add(box, bandH, bandV);
+      const y = getTerrainHeight(cx, cz) + 0.65;
+      g.position.set(cx, y, cz);
+      g.rotation.y = Math.random() * Math.PI;
+      this.scene.add(g);
+      this.crates.push({id: `crate_${this.idCounter++}`, mesh: g, x: cx, z: cz, y});
+    }
+  }
+
+  private breakCrate(index: number) {
+    const c = this.crates[index];
+    if (!c) return;
+    this.scene.remove(c.mesh);
+    this.crates.splice(index, 1);
+    this.cratesBroken += 1;
+    this.lastEvent = `Player smashed a golden treasure crate (+10 coins)`;
+    this.statusLine = `SMASH! Found +10 coins inside the treasure crate!`;
+    this.onCoins?.(10, 'Treasure crate');
+    this.emitSnapshot();
+    if (this.crates.length === 0) {
+      window.setTimeout(() => {
+        if (!this.disposed) this.spawnLootCrates();
+      }, 2400);
     }
   }
 
@@ -1609,32 +1812,51 @@ export class PlayroomEngine {
     const scale = 2.05 / Math.max(0.001, size.y);
     cloned.scale.multiplyScalar(scale);
     cloned.position.set(-center.x * scale, -box.min.y * scale, -center.z * scale);
+    const savedRootRot = this.playerRoot.rotation.clone();
+    this.playerRoot.rotation.set(0, 0, 0);
+    this.playerRoot.updateMatrixWorld(true);
+    const rootInvQ = new THREE.Quaternion();
+    this.playerRoot.getWorldQuaternion(rootInvQ).invert();
+
+    const boneNames = new Set([
+      'Hips',
+      'Torso',
+      'Head',
+      'Shoulder.L',
+      'Shoulder.R',
+      'UpperArm.L',
+      'UpperArm.R',
+      'LowerArm.L',
+      'LowerArm.R',
+      'Hand.L',
+      'Hand.R',
+      'UpperLeg.L',
+      'UpperLeg.R',
+      'LowerLeg.L',
+      'LowerLeg.R',
+      'Foot.L',
+      'Foot.R',
+    ]);
     cloned.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const m = child as THREE.Mesh;
         m.castShadow = !this.isSoftwareGl;
         m.receiveShadow = true;
+        // Disable frustum culling on skinned meshes so animated limbs never pop out of view
+        if ((m as THREE.SkinnedMesh).isSkinnedMesh) {
+          m.frustumCulled = false;
+        }
       }
-      if (
-        [
-          'Hips',
-          'Torso',
-          'UpperLeg.L',
-          'UpperLeg.R',
-          'LowerLeg.L',
-          'LowerLeg.R',
-          'UpperArm.L',
-          'UpperArm.R',
-          'LowerArm.L',
-          'LowerArm.R',
-          'Head',
-          'Hand.R',
-          'Hand.L',
-        ].includes(child.name)
-      ) {
+      if (boneNames.has(child.name) && child.parent) {
+        const bw = new THREE.Quaternion();
+        const pw = new THREE.Quaternion();
+        child.getWorldQuaternion(bw);
+        child.parent.getWorldQuaternion(pw);
         this.playerBoneRest.set(child.name, {
           bone: child,
           restQuat: child.quaternion.clone(),
+          restChar: rootInvQ.clone().multiply(bw),
+          restParentChar: rootInvQ.clone().multiply(pw),
         });
       }
     });
@@ -1643,16 +1865,21 @@ export class PlayroomEngine {
     wrap.add(cloned);
     this.playerRoot.add(wrap);
     this.playerModel = wrap;
+    this.playerRoot.rotation.copy(savedRootRot);
+    this.playerRoot.updateMatrixWorld(true);
 
-    // Attach weapon sockets directly to real Hand.R / Hand.L bones (normalized scale!)
-    const invScale = 1 / Math.max(0.0001, scale);
+    // Attach weapon sockets directly to real Hand.R / Hand.L bones (using real world scale so items aren't 100x too big!)
     this.playerRightSocket.parent?.remove(this.playerRightSocket);
     this.playerLeftSocket.parent?.remove(this.playerLeftSocket);
     const handR = this.playerBoneRest.get('Hand.R')?.bone;
     const handL = this.playerBoneRest.get('Hand.L')?.bone;
+    const tmpScale = new THREE.Vector3();
     if (handR) {
-      this.playerRightSocket.scale.setScalar(invScale);
+      handR.getWorldScale(tmpScale);
+      const invW = 1 / Math.max(0.001, Math.abs(tmpScale.y));
+      this.playerRightSocket.scale.setScalar(invW);
       this.playerRightSocket.position.set(0, 0, 0);
+      this.playerRightSocket.rotation.set(Math.PI * 0.45, 0, 0);
       handR.add(this.playerRightSocket);
     } else {
       this.playerRightSocket.scale.setScalar(1);
@@ -1660,8 +1887,11 @@ export class PlayroomEngine {
       wrap.add(this.playerRightSocket);
     }
     if (handL) {
-      this.playerLeftSocket.scale.setScalar(invScale);
+      handL.getWorldScale(tmpScale);
+      const invW = 1 / Math.max(0.001, Math.abs(tmpScale.y));
+      this.playerLeftSocket.scale.setScalar(invW);
       this.playerLeftSocket.position.set(0, 0, 0);
+      this.playerLeftSocket.rotation.set(Math.PI * 0.45, 0, 0);
       handL.add(this.playerLeftSocket);
     } else {
       this.playerLeftSocket.scale.setScalar(1);
@@ -1800,13 +2030,13 @@ export class PlayroomEngine {
       this.fireArrow();
       return;
     }
-    // Sword/axe/shield swing!
+    // Sword/axe/shield swing! Smash nearby treasure crates!
     this.swingTimer = 0.36;
     this.lastEvent = `Player swung the ${def.label}`;
-    // Spook very close animals playfully
-    for (const a of this.animals) {
-      if (Math.hypot(a.x - this.px, a.z - this.pz) < 6.5) {
-        this.spookAnimal(a, this.px, this.pz);
+    for (let i = this.crates.length - 1; i >= 0; i--) {
+      const c = this.crates[i];
+      if (Math.hypot(c.x - this.px, c.z - this.pz) < 3.6) {
+        this.breakCrate(i);
       }
     }
   }
@@ -1826,17 +2056,6 @@ export class PlayroomEngine {
     this.lastEvent = 'Player shot an arrow from their bow';
     this.statusLine = 'Thwip! Arrow launched through the forest!';
     this.emitSnapshot();
-  }
-
-  private spookAnimal(a: WildlifeEntity, fromX: number, fromZ: number) {
-    const dx = a.x - fromX;
-    const dz = a.z - fromZ;
-    const len = Math.max(0.01, Math.hypot(dx, dz));
-    a.targetX = THREE.MathUtils.clamp(a.x + (dx / len) * 24, -PLAY_RADIUS + 8, PLAY_RADIUS - 8);
-    a.targetZ = THREE.MathUtils.clamp(a.z + (dz / len) * 24, -PLAY_RADIUS + 8, PLAY_RADIUS - 8);
-    a.state = 'flee';
-    a.timer = 4.2;
-    this.setAnimalAnim(a, a.runAction);
   }
 
   private maybeDoOwnThing(cmd: 'follow' | 'stay' | 'take'): boolean {
@@ -1950,7 +2169,6 @@ export class PlayroomEngine {
       zone: getZoneName(this.px, this.pz),
       buddyMode: this.bMode,
       playerAvatar: this.playerAvatar,
-      playerAvatar: this.playerAvatar,
       playerHolding: this.pHolding ? ITEM_DEFS[this.pHolding].label : null,
       buddyHolding: this.bHolding ? ITEM_DEFS[this.bHolding].label : null,
       nearbyItem: nearItem ? ITEM_DEFS[nearItem.kind].label : null,
@@ -1959,6 +2177,7 @@ export class PlayroomEngine {
       groundItemsNearby: nearbyList,
       recentEvent: this.lastEvent,
       buddyRefusedNote: this.elapsed < this.bRefusedClearAt ? this.bRefusedNote : null,
+      questProgress: `Quest #${this.questLevel}: ${this.relicsCollected}/${this.relicsTotal} Golden Relics found, ${this.cratesBroken} treasure crates smashed.`,
     };
   }
 
@@ -2010,12 +2229,24 @@ export class PlayroomEngine {
   private emitSnapshot() {
     const nearItem = this.findNearestGroundItem(this.px, this.pz, 4.2);
     const nearAnimal = this.findNearestAnimal(this.px, this.pz, 14);
+    let nearestRelicDist: number | null = null;
+    let nearestRelicDir: string | null = null;
+    for (const r of this.relics) {
+      const dx = r.x - this.px;
+      const dz = r.z - this.pz;
+      const d = Math.hypot(dx, dz);
+      if (nearestRelicDist === null || d < nearestRelicDist) {
+        nearestRelicDist = Math.round(d);
+        nearestRelicDir = getCompassDir(dx, dz);
+      }
+    }
     this.onSnapshot({
       loadProgress: this.loadProgress,
       isReady: this.isReady,
       loadError: this.loadError,
       zone: getZoneName(this.px, this.pz),
       buddyMode: this.bMode,
+      playerAvatar: this.playerAvatar,
       playerHolding: this.pHolding ? ITEM_DEFS[this.pHolding].label : null,
       playerHoldingKind: this.pHolding,
       buddyHolding: this.bHolding ? ITEM_DEFS[this.bHolding].label : null,
@@ -2024,6 +2255,12 @@ export class PlayroomEngine {
       nearbyAnimal: nearAnimal ? nearAnimal.label : null,
       buddyDistance: Math.round(Math.hypot(this.bx - this.px, this.bz - this.pz)),
       itemsFound: this.itemsFound,
+      relicsCollected: this.relicsCollected,
+      relicsTotal: this.relicsTotal,
+      questLevel: this.questLevel,
+      nearestRelicDist,
+      nearestRelicDir,
+      cratesBroken: this.cratesBroken,
       statusLine: this.statusLine,
       totalEntities: this.animals.length,
     });
@@ -2104,33 +2341,123 @@ export class PlayroomEngine {
     this.playerRoot.position.set(this.px, this.py, this.pz);
     this.playerRoot.rotation.y = this.pyaw;
 
-    // Drive clean skeletal bone swing for BOTH real rigged Boy & Girl GLBs
+    // Drive EXACT character-space hierarchical skeletal animation for BOTH rigged Boy & Girl GLBs!
+    // (Verified against boy.glb and girl.glb T-pose bone axes so zero crab-walking, zero T-pose!)
     const moving = mag > 0.05 && this.pGrounded;
-    const legSwing = moving ? Math.sin(this.walkPhase) * 0.56 : 0;
-    const armSwing = moving ? Math.sin(this.walkPhase) * 0.42 : 0;
-    const rotBoneX = (name: string, angle: number) => {
+    const sprinting = moving && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
+    const inAir = !this.pGrounded;
+    const stride = sprinting ? 0.85 : 0.62;
+    const legSwing = moving ? Math.sin(this.walkPhase) * stride : inAir ? 0.35 : 0;
+    const armSwing = moving
+      ? Math.sin(this.walkPhase) * (sprinting ? 0.72 : 0.52)
+      : Math.sin(this.elapsed * 2.1) * 0.04;
+    const breath = Math.sin(this.elapsed * 2.2);
+
+    this.playerRoot.updateMatrixWorld(true);
+    this.playerRoot.getWorldQuaternion(_qRootInv).invert();
+
+    // Applies delta rotation in TRUE character space (+Z forward, +Y up, +X left),
+    // riding cleanly on top of the parent bone's current animated orientation.
+    const poseChar = (name: string, pitchX: number, yawY = 0, rollZ = 0) => {
       const entry = this.playerBoneRest.get(name);
-      if (!entry) return;
-      _q1.setFromAxisAngle(_xAxis, angle);
-      entry.bone.quaternion.copy(entry.restQuat).multiply(_q1);
+      if (!entry || !entry.bone.parent) return;
+      _eulPose.set(pitchX, yawY, rollZ, 'YXZ');
+      _q1.setFromEuler(_eulPose);
+      entry.bone.parent.getWorldQuaternion(_qParentChar);
+      _qParentChar.premultiply(_qRootInv);
+      _qParentDelta.copy(_qParentChar).multiply(_q2.copy(entry.restParentChar).invert());
+      _qTargetChar.copy(_qParentDelta).multiply(_q1).multiply(entry.restChar);
+      entry.bone.quaternion.copy(_qParentChar.invert()).multiply(_qTargetChar);
+      entry.bone.updateMatrixWorld(true);
     };
-    rotBoneX('UpperLeg.L', legSwing);
-    rotBoneX('UpperLeg.R', -legSwing);
-    rotBoneX('LowerLeg.L', moving ? Math.max(0, -legSwing) * 0.65 : 0);
-    rotBoneX('LowerLeg.R', moving ? Math.max(0, legSwing) * 0.65 : 0);
-    rotBoneX('UpperArm.L', this.pHolding && ITEM_DEFS[this.pHolding].isShield ? -0.65 : -armSwing);
+
+    // 1. Torso & Head (strictly top-down so child bones inherit lean/twist!)
+    const torsoLean = sprinting ? 0.22 : moving ? 0.11 : breath * 0.025;
+    const torsoTwist = moving ? -Math.sin(this.walkPhase) * 0.1 : 0;
+    poseChar('Torso', torsoLean, torsoTwist, 0);
+    poseChar('Head', -torsoLean * 0.6 + breath * 0.015, -torsoTwist * 0.7, 0);
+
+    // 2. Legs & Knees (+X bends knee BACKWARD, -X lifts thigh FORWARD!)
+    const legL = inAir ? -0.45 : -legSwing;
+    const legR = inAir ? 0.28 : legSwing;
+    const kneeL = moving ? Math.max(0.08, -legL * 0.95 + 0.15) : inAir ? 0.85 : 0.04;
+    const kneeR = moving ? Math.max(0.08, -legR * 0.95 + 0.15) : inAir ? 0.55 : 0.04;
+    poseChar('UpperLeg.L', legL);
+    poseChar('LowerLeg.L', kneeL);
+    poseChar('Foot.L', moving ? -kneeL * 0.35 : 0);
+    poseChar('UpperLeg.R', legR);
+    poseChar('LowerLeg.R', kneeR);
+    poseChar('Foot.R', moving ? -kneeR * 0.35 : 0);
+
+    // 3. Relax Arms DOWN from T-pose (rollZ = -1.28 drops Left arm down, +1.28 drops Right arm down!)
+    const shieldHeld = Boolean(this.pHolding && ITEM_DEFS[this.pHolding].isShield);
+    poseChar(
+      'UpperArm.L',
+      shieldHeld ? -0.82 : inAir ? -0.55 : -armSwing,
+      0,
+      shieldHeld ? -0.92 : -1.26,
+    );
+    poseChar(
+      'LowerArm.L',
+      shieldHeld ? -0.95 : moving ? -0.35 - Math.max(0, -armSwing) * 0.65 : -0.18,
+    );
 
     if (this.swingTimer > 0) {
       this.swingTimer = Math.max(0, this.swingTimer - dt);
       const t = 1 - this.swingTimer / 0.36;
-      rotBoneX('UpperArm.R', -1.4 + Math.sin(t * Math.PI) * 1.9);
+      const swingPitch = -1.95 + Math.sin(t * Math.PI) * 2.15;
+      poseChar('UpperArm.R', swingPitch, -0.25, 0.98);
+      poseChar('LowerArm.R', -0.45);
+    } else if (this.pHolding && ITEM_DEFS[this.pHolding].isBow) {
+      poseChar('UpperArm.R', -1.28, 0.1, 1.1);
+      poseChar('LowerArm.R', -0.32);
+    } else if (this.pHolding) {
+      poseChar('UpperArm.R', -0.55 + armSwing * 0.4, 0, 1.12);
+      poseChar('LowerArm.R', -0.62);
     } else {
-      rotBoneX('UpperArm.R', this.pHolding ? -0.45 : armSwing);
+      poseChar('UpperArm.R', inAir ? -0.55 : armSwing, 0, 1.26);
+      poseChar('LowerArm.R', moving ? -0.35 - Math.max(0, armSwing) * 0.65 : -0.18);
     }
+
     if (this.playerModel) {
       this.playerModel.position.y = moving
-        ? Math.abs(Math.sin(this.walkPhase)) * 0.09
-        : Math.sin(this.elapsed * 2.2) * 0.025;
+        ? Math.abs(Math.sin(this.walkPhase)) * 0.1
+        : Math.sin(this.elapsed * 2.2) * 0.028;
+    }
+
+    // Collect glowing Golden Relics when walking/jumping near them!
+    for (let i = this.relics.length - 1; i >= 0; i--) {
+      const r = this.relics[i];
+      if (Math.hypot(r.x - this.px, r.z - this.pz) < 2.6) {
+        this.scene.remove(r.mesh);
+        this.relics.splice(i, 1);
+        this.relicsCollected += 1;
+        this.bCheerTimer = 1.1;
+        this.bvy = 7.5;
+        this.onCoins?.(15, `Golden Relic (${this.relicsCollected}/${this.relicsTotal})`);
+        if (this.relics.length === 0) {
+          const cleared = this.questLevel;
+          this.questLevel += 1;
+          this.onCoins?.(50, `Quest #${cleared} Complete!`);
+          this.statusLine = `Quest #${cleared} COMPLETE! +50 bonus coins! Spawning new relics...`;
+          this.lastEvent = `Completed Golden Relic Quest #${cleared}!`;
+          this.onReaction(
+            `WOOHOO!! We found ALL ${this.relicsTotal} Golden Relics and cleared Quest #${cleared}! +50 bonus coins! Let's do the next one!`,
+            'excited',
+            'cheer',
+          );
+          this.spawnRelicWave();
+        } else {
+          this.statusLine = `Got a Golden Relic! ${this.relicsCollected}/${this.relicsTotal} found (+15 coins)`;
+          this.lastEvent = `Collected Golden Relic ${this.relicsCollected} of ${this.relicsTotal}`;
+          this.onReaction(
+            `NICE! Golden Relic ${this.relicsCollected} out of ${this.relicsTotal}! Follow the next light beam!`,
+            'excited',
+            'cheer',
+          );
+        }
+        this.emitSnapshot();
+      }
     }
   }
 
@@ -2235,27 +2562,28 @@ export class PlayroomEngine {
     const talkBounce = this.bTalkPulse ? Math.abs(Math.sin(this.elapsed * 16)) * 0.09 : 0;
     this.buddy.bodyPivot.position.y = 1.05 + bounce + talkBounce;
 
-    this.buddy.leftFoot.position.z = moving ? Math.sin(this.elapsed * 11) * 0.22 : 0;
-    this.buddy.rightFoot.position.z = moving ? -Math.sin(this.elapsed * 11) * 0.22 : 0;
-
     if (this.bCheerTimer > 0) {
       this.bCheerTimer = Math.max(0, this.bCheerTimer - dt);
-      this.buddy.leftHandPivot.position.y = 0.28 + Math.sin(this.elapsed * 20) * 0.14;
-      this.buddy.rightHandPivot.position.y = 0.34 + Math.cos(this.elapsed * 20) * 0.14;
-    } else {
-      this.buddy.leftHandPivot.position.y = THREE.MathUtils.damp(
-        this.buddy.leftHandPivot.position.y,
-        -0.04 + Math.sin(this.elapsed * 3.2) * 0.05,
-        8,
-        dt,
-      );
-      this.buddy.rightHandPivot.position.y = THREE.MathUtils.damp(
-        this.buddy.rightHandPivot.position.y,
-        this.bHolding ? 0.08 : -0.04 + Math.cos(this.elapsed * 3.2) * 0.05,
-        8,
-        dt,
-      );
     }
+
+    const gesture =
+      this.bCheerTimer > 0
+        ? 'cheer'
+        : this.bHolding
+          ? 'holdRight'
+          : moving
+            ? 'wave'
+            : 'idle';
+
+    this.buddy.updateHands({
+      dt,
+      elapsed: this.elapsed,
+      gesture,
+      speaking: this.bTalkPulse > 0.5,
+      bodyVelX: moving ? Math.sin(this.byaw) * 3 : 0,
+      bodyVelY: this.bvy * 0.25,
+      bodyVelZ: moving ? Math.cos(this.byaw) * 3 : 0,
+    });
 
     this.buddy.updateFace({
       expression: this.bCheerTimer > 0 ? 'excited' : this.bExpr,
@@ -2270,9 +2598,7 @@ export class PlayroomEngine {
       a.timer -= dt;
 
       const distToPlayer = Math.hypot(a.x - this.px, a.z - this.pz);
-      if (distToPlayer < 8.0 && a.state !== 'flee' && (a.kind === 'deer' || a.kind === 'stag' || a.kind === 'fox')) {
-        this.spookAnimal(a, this.px, this.pz);
-      }
+      // Zero animal collisions: players and Smiley glide smoothly past wildlife!
 
       // First-time playful wildlife reaction (gentle cooldown!)
       if (
@@ -2334,16 +2660,24 @@ export class PlayroomEngine {
         ar.mesh.position.copy(ar.pos);
         _v1.copy(ar.pos).add(ar.vel);
         ar.mesh.lookAt(_v1);
-        const gy = getTerrainHeight(ar.pos.x, ar.pos.z);
-        if (ar.pos.y <= gy + 0.1) {
-          ar.pos.y = gy + 0.1;
-          ar.mesh.position.copy(ar.pos);
-          ar.stuck = true;
-          ar.life = Math.min(ar.life, 2.2);
-          for (const a of this.animals) {
-            if (Math.hypot(a.x - ar.pos.x, a.z - ar.pos.z) < 9.5) {
-              this.spookAnimal(a, ar.pos.x, ar.pos.z);
-            }
+        // Check arrow hits against smashable treasure crates!
+        let hitCrate = false;
+        for (let ci = this.crates.length - 1; ci >= 0; ci--) {
+          const c = this.crates[ci];
+          if (Math.hypot(ar.pos.x - c.x, ar.pos.z - c.z) < 1.35 && Math.abs(ar.pos.y - c.y) < 1.6) {
+            this.breakCrate(ci);
+            ar.life = 0;
+            hitCrate = true;
+            break;
+          }
+        }
+        if (!hitCrate) {
+          const gy = getTerrainHeight(ar.pos.x, ar.pos.z);
+          if (ar.pos.y <= gy + 0.1) {
+            ar.pos.y = gy + 0.1;
+            ar.mesh.position.copy(ar.pos);
+            ar.stuck = true;
+            ar.life = Math.min(ar.life, 2.2);
           }
         }
       }
@@ -2415,10 +2749,17 @@ export class PlayroomEngine {
       this.fireLight.intensity = 13 + Math.sin(this.elapsed * 13) * 2.2 + Math.cos(this.elapsed * 7.5) * 1.4;
     }
 
-    // Hover & spin ground items softly
+    // Hover & spin ground items and glowing Quest Relics softly
     for (const item of this.groundItems) {
       item.mesh.position.y = item.baseY + Math.sin(this.elapsed * 2.8 + item.bobPhase) * 0.16;
       item.mesh.rotation.y += dt * 1.35;
+    }
+    for (const r of this.relics) {
+      r.mesh.position.y = r.baseY + Math.sin(this.elapsed * 2.6 + r.phase) * 0.28;
+      r.star.rotation.y += dt * 2.2;
+      r.star.rotation.x += dt * 0.9;
+      r.ring.rotation.z -= dt * 1.8;
+      r.ring.rotation.x = Math.sin(this.elapsed * 1.5 + r.phase) * 0.6;
     }
 
     if (this.isReady) {

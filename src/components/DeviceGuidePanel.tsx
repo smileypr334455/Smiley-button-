@@ -110,20 +110,18 @@ export function DeviceGuidePanel({
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5 p-1.5 rounded-xl bg-[#E7F0F5]">
+        <div className="grid grid-cols-2 gap-2 p-1.5 rounded-xl bg-[#E7F0F5]">
           {(
             [
-              {id: 'ai', label: 'Original (Smooth)'},
-              {id: 'buddy', label: 'Buddy (Unlimited)'},
-              {id: 'cartoon', label: 'Cartoon (Unlimited)'},
-              {id: 'browser', label: 'Browser (Offline)'},
+              {id: 'boy', label: 'Boy Voice'},
+              {id: 'girl', label: 'Girl Voice'},
             ] as const
           ).map((opt) => (
             <button
               key={opt.id}
               type="button"
               onClick={() => onUpdateVoice({voiceMode: opt.id})}
-              className={`py-2.5 px-2.5 text-xs font-bold rounded-lg transition-colors cursor-pointer min-h-[44px] ${
+              className={`py-3 px-3 text-sm font-bold rounded-lg transition-colors cursor-pointer min-h-[46px] ${
                 voiceSettings.voiceMode === opt.id
                   ? 'bg-white text-[#0D2532] shadow-sm'
                   : 'text-[#4B6B7A] hover:text-[#0D2532]'
@@ -135,11 +133,9 @@ export function DeviceGuidePanel({
         </div>
 
         <p className="text-xs text-[#4C6D7D] leading-relaxed">
-          {voiceSettings.voiceMode === 'ai'
-            ? 'Uses Smiley’s smooth original voice (requires free GEMINI_API_KEY on Render) and drops gently to smooth Buddy if the daily free limit fills up.'
-            : voiceSettings.voiceMode === 'browser'
-              ? 'Uses your device’s built-in offline voice.'
-              : 'Uses the same smooth natural voice on every reply with no daily limit.'}
+          {voiceSettings.voiceMode === 'girl'
+            ? 'Locked to the goofy Girl voice for every single message until you switch.'
+            : 'Locked to the original goofy Boy voice for every single message until you switch.'}
         </p>
 
         <div className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#0D2532]">
@@ -162,41 +158,6 @@ export function DeviceGuidePanel({
             <span>Fun sound effects</span>
           </label>
         </div>
-
-        {voiceSettings.voiceMode === 'browser' && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
-            <label className="space-y-1.5">
-              <div className="flex justify-between text-xs text-[#496A79]">
-                <span>Goofy pitch</span>
-                <span className="tabular-nums font-medium">{voiceSettings.browserPitch.toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={0.8}
-                max={2}
-                step={0.05}
-                value={voiceSettings.browserPitch}
-                onChange={(e) => onUpdateVoice({browserPitch: Number(e.target.value)})}
-                className="w-full accent-[#0092AD]"
-              />
-            </label>
-            <label className="space-y-1.5">
-              <div className="flex justify-between text-xs text-[#496A79]">
-                <span>Speed</span>
-                <span className="tabular-nums font-medium">{voiceSettings.browserRate.toFixed(2)}</span>
-              </div>
-              <input
-                type="range"
-                min={0.8}
-                max={1.5}
-                step={0.05}
-                value={voiceSettings.browserRate}
-                onChange={(e) => onUpdateVoice({browserRate: Number(e.target.value)})}
-                className="w-full accent-[#0092AD]"
-              />
-            </label>
-          </div>
-        )}
       </section>
 
       {/* Honest live capability checklist */}

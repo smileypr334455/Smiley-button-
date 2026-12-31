@@ -4,9 +4,10 @@ let sharedAudioCtx: AudioContext | null = null;
 let currentBufferSource: AudioBufferSourceNode | null = null;
 let persistentAudioEl: HTMLAudioElement | null = null;
 let currentObjectUrl: string | null = null;
+let currentFetchAbort: AbortController | null = null;
+let levelTimerId: number | null = null;
 let audioUnlocked = false;
 let activeSpeakSeq = 0;
-let activeUtterance: SpeechSynthesisUtterance | null = null;
 let mediaSessionInitialized = false;
 
 function ensureMediaSession(): void {
@@ -18,7 +19,7 @@ function ensureMediaSession(): void {
     navigator.mediaSession.metadata = new MediaMetadata({
       title: 'Smiley Buddy',
       artist: 'Voice Companion',
-      album: 'Always-On Voice',
+      album: 'Locked Voice',
       artwork: [
         {src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png'},
         {src: '/pwa-512x512.png', sizes: '512x512', type: 'image/png'},
@@ -40,7 +41,6 @@ function setMediaPlaybackState(state: 'playing' | 'paused' | 'none'): void {
   }
 }
 
-// Tiny valid silent WAV (44 bytes + 1 sample) used to prime HTMLAudioElement on iOS/iPadOS
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -68,9 +68,8 @@ function getPersistentAudioEl(): HTMLAudioElement | null {
 }
 
 /**
- * Unlocks both Web Audio (AudioContext) and the reusable HTMLAudioElement
- * inside a user gesture so async TTS replies always auto-play reliably on
- * iPhone Safari, iPadOS Safari, and desktop browsers.
+ * Unlocks both Web Audio and the reusable HTMLAudioElement inside a user
+ * gesture so async TTS replies auto-play smoothly on iPhone, iPad, and desktop.
  */
 export function unlockAudioForIOS(): void {
   if (typeof window === 'undefined') return;
@@ -82,7 +81,6 @@ export function unlockAudioForIOS(): void {
     }
     if (!audioUnlocked) {
       try {
-        // Play a 1-sample silent buffer to satisfy iOS WebKit Web Audio unlock
         const buf = ctx.createBuffer(1, 1, 22050);
         const src = ctx.createBufferSource();
         src.buffer = buf;
@@ -94,12 +92,10 @@ export function unlockAudioForIOS(): void {
     }
   }
 
-  // Prime the single reusable <audio> element once during the first user gesture
   const el = getPersistentAudioEl();
   if (el && !audioUnlocked) {
     audioUnlocked = true;
-    const prevSrc = el.src;
-    if (!prevSrc) {
+    if (!el.src) {
       el.src = SILENT_WAV_DATA_URI;
       el.volume = 0.01;
       el.play()
@@ -114,20 +110,43 @@ export function unlockAudioForIOS(): void {
         });
     }
   }
+}
 
-  // Warm up speechSynthesis voice list silently (some browsers lazy-load voices)
-  if ('speechSynthesis' in window) {
-    try {
-      window.speechSynthesis.getVoices();
-    } catch {
-      // Ignore
-    }
+function clearLevelTimer(): void {
+  if (levelTimerId !== null) {
+    clearInterval(levelTimerId);
+    levelTimerId = null;
   }
 }
 
+function startLevelPulse(seq: number, onLevel: (level: number) => void): void {
+  clearLevelTimer();
+  let t = 0;
+  levelTimerId = window.setInterval(() => {
+    if (seq !== activeSpeakSeq) {
+      clearLevelTimer();
+      return;
+    }
+    t += 0.35;
+    const lvl = 0.45 + Math.abs(Math.sin(t * 2.1)) * 0.4 + Math.random() * 0.12;
+    onLevel(Math.min(1, lvl));
+  }, 85);
+}
+
+/** Immediately cancel any pending TTS request and stop active audio (zero overlap!). */
 export function stopAllSpeech(onLevel?: (level: number) => void): void {
   activeSpeakSeq += 1;
-  activeUtterance = null;
+  clearLevelTimer();
+
+  if (currentFetchAbort) {
+    try {
+      currentFetchAbort.abort();
+    } catch {
+      // Ignore
+    }
+    currentFetchAbort = null;
+  }
+
   if (currentBufferSource) {
     try {
       currentBufferSource.onended = null;
@@ -141,6 +160,9 @@ export function stopAllSpeech(onLevel?: (level: number) => void): void {
 
   if (persistentAudioEl) {
     try {
+      persistentAudioEl.onplay = null;
+      persistentAudioEl.onended = null;
+      persistentAudioEl.onerror = null;
       persistentAudioEl.pause();
       persistentAudioEl.currentTime = 0;
     } catch {
@@ -165,7 +187,133 @@ export function stopAllSpeech(onLevel?: (level: number) => void): void {
   onLevel?.(0);
 }
 
-/** Play playful synthesized cartoon SFX via Web Audio API (zero external downloads). */
+/** Soft reusable warm master bus so cartoon Foley always sounds clean, round, and broadcast-warm (never harsh/AI-buzzy). */
+function getCartoonMaster(ctx: AudioContext): AudioNode {
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.setValueAtTime(3800, ctx.currentTime);
+  lp.Q.setValueAtTime(0.7, ctx.currentTime);
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.setValueAtTime(-16, ctx.currentTime);
+  comp.knee.setValueAtTime(18, ctx.currentTime);
+  comp.ratio.setValueAtTime(4, ctx.currentTime);
+  comp.attack.setValueAtTime(0.004, ctx.currentTime);
+  comp.release.setValueAtTime(0.14, ctx.currentTime);
+  lp.connect(comp);
+  comp.connect(ctx.destination);
+  return lp;
+}
+
+function makeNoiseBuffer(ctx: AudioContext, duration: number, pink = false): AudioBuffer {
+  const len = Math.max(1, Math.floor(ctx.sampleRate * duration));
+  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+  const d = buf.getChannelData(0);
+  let b0 = 0;
+  let b1 = 0;
+  let b2 = 0;
+  for (let i = 0; i < len; i++) {
+    const w = Math.random() * 2 - 1;
+    if (pink) {
+      b0 = 0.997 * b0 + w * 0.029;
+      b1 = 0.985 * b1 + w * 0.032;
+      b2 = 0.950 * b2 + w * 0.048;
+      d[i] = (b0 + b1 + b2 + w * 0.12) * 2.2;
+    } else {
+      d[i] = w;
+    }
+  }
+  return buf;
+}
+
+/** Play a classic woody xylophone/glockenspiel mallet chime (fundamental + struck overtone). */
+function playMalletNote(
+  ctx: AudioContext,
+  dest: AudioNode,
+  freq: number,
+  start: number,
+  dur: number,
+  peak = 0.16,
+  metallic = false,
+): void {
+  const fOsc = ctx.createOscillator();
+  const fGain = ctx.createGain();
+  fOsc.type = 'sine';
+  fOsc.frequency.setValueAtTime(freq, start);
+  fGain.gain.setValueAtTime(0.0001, start);
+  fGain.gain.linearRampToValueAtTime(peak, start + 0.004);
+  fGain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+  fOsc.connect(fGain).connect(dest);
+  fOsc.start(start);
+  fOsc.stop(start + dur + 0.02);
+
+  // Classic wooden marimba (3.0x) or bright glockenspiel (2.756x) ping!
+  const oOsc = ctx.createOscillator();
+  const oGain = ctx.createGain();
+  oOsc.type = 'sine';
+  oOsc.frequency.setValueAtTime(freq * (metallic ? 2.756 : 3.0), start);
+  oGain.gain.setValueAtTime(0.0001, start);
+  oGain.gain.linearRampToValueAtTime(peak * (metallic ? 0.36 : 0.28), start + 0.002);
+  oGain.gain.exponentialRampToValueAtTime(0.0001, start + dur * 0.38);
+  oOsc.connect(oGain).connect(dest);
+  oOsc.start(start);
+  oOsc.stop(start + dur * 0.42 + 0.02);
+}
+
+/** Play a breathy classic cartoon slide-whistle swoop. */
+function playSlideWhistle(
+  ctx: AudioContext,
+  dest: AudioNode,
+  fStart: number,
+  fEnd: number,
+  start: number,
+  dur: number,
+  peak = 0.14,
+  vibHz = 0,
+  vibDepth = 0,
+): void {
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(fStart, start);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(80, fEnd), start + dur);
+
+  if (vibHz > 0 && vibDepth > 0) {
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(vibHz, start);
+    lfoGain.gain.setValueAtTime(vibDepth, start);
+    lfo.connect(lfoGain).connect(osc.frequency);
+    lfo.start(start);
+    lfo.stop(start + dur + 0.03);
+  }
+
+  // Gentle air breath texture layered under the pure whistle
+  const noise = ctx.createBufferSource();
+  noise.buffer = makeNoiseBuffer(ctx, dur, true);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(fStart, start);
+  bp.frequency.exponentialRampToValueAtTime(Math.max(120, fEnd), start + dur);
+  bp.Q.setValueAtTime(5.5, start);
+  const nGain = ctx.createGain();
+  nGain.gain.setValueAtTime(peak * 0.32, start);
+  nGain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+  gain.gain.setValueAtTime(0.0001, start);
+  gain.gain.linearRampToValueAtTime(peak, start + 0.015);
+  gain.gain.setValueAtTime(peak * 0.9, start + dur * 0.7);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+
+  osc.connect(gain).connect(dest);
+  noise.connect(bp).connect(nGain).connect(dest);
+  osc.start(start);
+  osc.stop(start + dur + 0.03);
+  noise.start(start);
+  noise.stop(start + dur + 0.03);
+}
+
+/** Play clean goofy classic cartoon SFX (Tom & Jerry / Hanna-Barbera Foley style via Web Audio). */
 export function playCartoonSfx(sfx: SfxType): void {
   if (!sfx || sfx === 'none') return;
   const ctx = getAudioContext();
@@ -175,151 +323,247 @@ export function playCartoonSfx(sfx: SfxType): void {
   }
 
   const now = ctx.currentTime;
-
-  const makeTone = (
-    type: OscillatorType,
-    startFreq: number,
-    endFreq: number,
-    duration: number,
-    gainPeak = 0.14,
-    offset = 0,
-  ) => {
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(startFreq, now + offset);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(40, endFreq), now + offset + duration);
-    gain.gain.setValueAtTime(0.0001, now + offset);
-    gain.gain.linearRampToValueAtTime(gainPeak, now + offset + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + duration);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now + offset);
-    osc.stop(now + offset + duration + 0.02);
-  };
+  const out = getCartoonMaster(ctx);
 
   switch (sfx) {
-    case 'boing':
-      makeTone('sine', 190, 560, 0.16, 0.16, 0);
-      makeTone('sine', 520, 290, 0.14, 0.12, 0.14);
-      makeTone('sine', 300, 480, 0.12, 0.09, 0.25);
+    case 'boing': {
+      // Classic coiled bedspring / jaw-harp BOI-OI-OING!
+      const osc = ctx.createOscillator();
+      const lfo = ctx.createOscillator();
+      const lfoGain = ctx.createGain();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(165, now);
+      osc.frequency.exponentialRampToValueAtTime(340, now + 0.08);
+      osc.frequency.exponentialRampToValueAtTime(245, now + 0.56);
+
+      lfo.type = 'sine';
+      lfo.frequency.setValueAtTime(24, now);
+      lfo.frequency.exponentialRampToValueAtTime(11, now + 0.56);
+      lfoGain.gain.setValueAtTime(150, now);
+      lfoGain.gain.exponentialRampToValueAtTime(16, now + 0.56);
+      lfo.connect(lfoGain).connect(osc.frequency);
+
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'peaking';
+      bp.frequency.setValueAtTime(680, now);
+      bp.Q.setValueAtTime(2.4, now);
+      bp.gain.setValueAtTime(8, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.24, now + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.58);
+
+      osc.connect(bp).connect(gain).connect(out);
+      lfo.start(now);
+      osc.start(now);
+      lfo.stop(now + 0.6);
+      osc.stop(now + 0.6);
       break;
-    case 'cheer':
-      makeTone('triangle', 440, 554, 0.12, 0.12, 0);
-      makeTone('triangle', 554, 659, 0.12, 0.12, 0.09);
-      makeTone('triangle', 659, 880, 0.24, 0.14, 0.18);
+    }
+    case 'cheer': {
+      // Upbeat cartoon xylophone run + bright glockenspiel ding!
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((f, idx) => {
+        playMalletNote(ctx, out, f, now + idx * 0.055, idx === notes.length - 1 ? 0.42 : 0.16, 0.15, idx >= 3);
+      });
       break;
-    case 'scream':
-      makeTone('sawtooth', 480, 1180, 0.18, 0.09, 0);
-      makeTone('triangle', 980, 620, 0.22, 0.11, 0.16);
-      makeTone('sawtooth', 680, 1280, 0.15, 0.07, 0.34);
+    }
+    case 'scream': {
+      // Classic cartoon startled slide-whistle panic swoop with frantic wobble + tiny woodblock knock!
+      playMalletNote(ctx, out, 980, now, 0.045, 0.12, false);
+      playSlideWhistle(ctx, out, 460, 1420, now, 0.24, 0.15, 22, 65);
+      playSlideWhistle(ctx, out, 1360, 720, now + 0.24, 0.22, 0.12, 18, 45);
       break;
-    case 'gasp':
-      makeTone('sine', 280, 740, 0.14, 0.13, 0);
+    }
+    case 'gasp': {
+      // Crisp cartoon double-take "BLOOP!" + eyebrow-raise slide chirp
+      playSlideWhistle(ctx, out, 380, 1060, now, 0.13, 0.15);
+      playMalletNote(ctx, out, 1180, now + 0.1, 0.09, 0.09, false);
       break;
-    case 'cry':
-      makeTone('sine', 520, 390, 0.22, 0.1, 0);
-      makeTone('sine', 440, 320, 0.24, 0.1, 0.24);
-      makeTone('sine', 370, 240, 0.32, 0.09, 0.5);
+    }
+    case 'cry': {
+      // Classic sad cartoon muted-trombone "wah, wah, wah-waaaaah"
+      const segs: Array<[number, number, number, number]> = [
+        [311, 293, 0, 0.22],
+        [293, 277, 0.24, 0.22],
+        [277, 250, 0.48, 0.46],
+      ];
+      for (const [f0, f1, off, dur] of segs) {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(f0, now + off);
+        osc.frequency.linearRampToValueAtTime(f1, now + off + dur);
+        const formant = ctx.createBiquadFilter();
+        formant.type = 'bandpass';
+        formant.frequency.setValueAtTime(920, now + off);
+        formant.frequency.exponentialRampToValueAtTime(420, now + off + dur);
+        formant.Q.setValueAtTime(3.2, now + off);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now + off);
+        g.gain.linearRampToValueAtTime(0.18, now + off + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + off + dur);
+        osc.connect(formant).connect(g).connect(out);
+        osc.start(now + off);
+        osc.stop(now + off + dur + 0.03);
+      }
       break;
-    case 'sigh':
-      makeTone('sine', 380, 145, 0.42, 0.1, 0);
+    }
+    case 'sigh': {
+      // Gentle cartoon slide-whistle deflation + warm breathy exhale
+      playSlideWhistle(ctx, out, 480, 175, now, 0.42, 0.11);
       break;
-    case 'grump':
-      makeTone('sawtooth', 220, 130, 0.14, 0.07, 0);
-      makeTone('sawtooth', 180, 110, 0.18, 0.07, 0.16);
+    }
+    case 'grump': {
+      // Funny muffled cartoon tuba "bomp-bomp"
+      const hits: Array<[number, number, number]> = [
+        [146, 112, 0],
+        [124, 92, 0.17],
+      ];
+      for (const [f0, f1, off] of hits) {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(f0, now + off);
+        osc.frequency.exponentialRampToValueAtTime(f1, now + off + 0.14);
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(380, now + off);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now + off);
+        g.gain.linearRampToValueAtTime(0.28, now + off + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + off + 0.16);
+        osc.connect(lp).connect(g).connect(out);
+        osc.start(now + off);
+        osc.stop(now + off + 0.18);
+      }
       break;
+    }
   }
 }
 
-function speakWithBrowserFallback(
-  text: string,
-  expression: Expression,
-  settings: VoiceSettings,
-  onSpeakingChange: (speaking: boolean) => void,
-  onLevel: (level: number) => void,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      resolve(false);
-      return;
-    }
+/** Crisp papery crayon/pencil scratch stroke for Smiley's clipboard writing. */
+export function playPencilScribble(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  const dur = 0.075;
+  const src = ctx.createBufferSource();
+  src.buffer = makeNoiseBuffer(ctx, dur, true);
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.setValueAtTime(1900 + Math.random() * 1100, now);
+  filter.frequency.linearRampToValueAtTime(2400 + Math.random() * 700, now + dur);
+  filter.Q.setValueAtTime(3.2, now);
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(0.09, now + 0.012);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+  src.connect(filter).connect(gain).connect(out);
+  src.start(now);
+}
 
-    try {
-      window.speechSynthesis.cancel();
-    } catch {
-      // Ignore
-    }
+/** Clean Hanna-Barbera zip/whoosh whistle when flipping the clipboard or tossing a prop. */
+export function playWhooshSfx(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  playSlideWhistle(ctx, out, 280, 920, now, 0.14, 0.11);
+  const air = ctx.createBufferSource();
+  air.buffer = makeNoiseBuffer(ctx, 0.18, true);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(420, now);
+  bp.frequency.exponentialRampToValueAtTime(2100, now + 0.15);
+  bp.Q.setValueAtTime(1.8, now);
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.linearRampToValueAtTime(0.11, now + 0.05);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
+  air.connect(bp).connect(g).connect(out);
+  air.start(now);
+}
 
-    // Strip asterisks or extra punctuation that sounds odd in speech synthesis
-    const spokenText = text.replace(/\*[^*]*\*/g, '').replace(/\s+/g, ' ').trim();
-    const utter = new SpeechSynthesisUtterance(spokenText || text);
+/** Hollow cartoon cheek-pop / bottle-plop when a prop magically pops in. */
+export function playPopSfx(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(290, now);
+  osc.frequency.exponentialRampToValueAtTime(860, now + 0.065);
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.linearRampToValueAtTime(0.22, now + 0.008);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+  osc.connect(gain).connect(out);
+  osc.start(now);
+  osc.stop(now + 0.09);
+}
 
-    // Prefer the cleanest, most natural English voices (avoid robotic novelty voices)
-    const voices = window.speechSynthesis.getVoices();
-    const preferred =
-      voices.find((v) => /google us english|samantha|ava|allison|nicky|aaron|alex/i.test(v.name)) ||
-      voices.find((v) => v.lang === 'en-US' && !/novelty|bad news|bells|boing|bubbles|cellos|deranged|fred|good news|hysterical|junior|organ|pipe|ralph|trinoids|whisper|zarvox|albert/i.test(v.name)) ||
-      voices.find((v) => v.lang.startsWith('en'));
-    if (preferred) utter.voice = preferred;
+/** Gentle sleepy cartoon snore-whistle when Smiley curls up on his pillow. */
+export function playSnoreSfx(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  // Soft falling pillow puff + rising goofy cartoon "zzz-wheee" whistle
+  playSlideWhistle(ctx, out, 210, 420, now, 0.34, 0.075, 16, 12);
+  playSlideWhistle(ctx, out, 460, 220, now + 0.38, 0.36, 0.06);
+}
 
-    // Gentle, smooth pitch so the backup voice sounds warm instead of weird/chipmunk
-    let pitch = 1.08;
-    let rate = 1.02;
-    if (expression === 'shocked') {
-      pitch = 1.18;
-      rate = 1.08;
-    } else if (expression === 'sad') {
-      pitch = 0.94;
-      rate = 0.92;
-    } else if (expression === 'sigh' || expression === 'mad') {
-      pitch = 0.96;
-      rate = 0.97;
-    } else if (expression === 'excited') {
-      pitch = 1.14;
-      rate = 1.06;
-    }
+/** Comedic tiny chair creak + soft cushion plop when Smiley sits down. */
+export function playChairSitSfx(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  // Little cushion "fwoomp!"
+  const osc = ctx.createOscillator();
+  const g = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(175, now);
+  osc.frequency.exponentialRampToValueAtTime(72, now + 0.14);
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.linearRampToValueAtTime(0.22, now + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
+  osc.connect(g).connect(out);
+  osc.start(now);
+  osc.stop(now + 0.18);
+  // Tiny playful wood squeak right after
+  playSlideWhistle(ctx, out, 620, 490, now + 0.1, 0.08, 0.06, 28, 18);
+}
 
-    // Only nudge pitch gently if user explicitly adjusted sliders in browser mode
-    if (settings.voiceMode === 'browser') {
-      pitch = Math.min(1.3, Math.max(0.85, settings.browserPitch));
-      rate = Math.min(1.25, Math.max(0.85, settings.browserRate));
-    }
-
-    utter.pitch = pitch;
-    utter.rate = rate;
-
-    // Keep a module reference so iOS Safari / Chromium never garbage-collect mid-speech
-    activeUtterance = utter;
-
-    utter.onstart = () => {
-      if (activeUtterance !== utter) return;
-      onSpeakingChange(true);
-      onLevel(0.6);
-    };
-    utter.onend = () => {
-      if (activeUtterance !== utter) return;
-      activeUtterance = null;
-      onLevel(0);
-      onSpeakingChange(false);
-      resolve(true);
-    };
-    utter.onerror = () => {
-      if (activeUtterance !== utter) return;
-      activeUtterance = null;
-      onLevel(0);
-      onSpeakingChange(false);
-      resolve(false);
-    };
-
-    try {
-      window.speechSynthesis.speak(utter);
-    } catch {
-      if (activeUtterance === utter) activeUtterance = null;
-      onLevel(0);
-      onSpeakingChange(false);
-      resolve(false);
-    }
+/** Sparkling classic cartoon idea chimes (great for clipboard reveal / magic moments). */
+export function playSparkleSfx(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    ctx.resume().catch(() => {});
+  }
+  const now = ctx.currentTime;
+  const out = getCartoonMaster(ctx);
+  const freqs = [1046.5, 1318.5, 1568, 2093];
+  freqs.forEach((f, i) => {
+    playMalletNote(ctx, out, f, now + i * 0.048, 0.28, 0.085, true);
   });
 }
 
@@ -332,7 +576,6 @@ function base64ToBytes(base64: string): Uint8Array {
   return bytes;
 }
 
-/** Play WAV bytes via unlocked AudioContext first (best auto-play on iOS/iPadOS/desktop). */
 async function playViaWebAudio(
   bytes: Uint8Array,
   seq: number,
@@ -347,10 +590,9 @@ async function playViaWebAudio(
   if (ctx.state !== 'running' || seq !== activeSpeakSeq) return false;
 
   try {
-    // Pass a standalone ArrayBuffer copy so decoding never detaches the original bytes
     const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
     const buffer = await ctx.decodeAudioData(copy);
-    if (seq !== activeSpeakSeq) return true; // Superseded by a newer reply
+    if (seq !== activeSpeakSeq) return true;
 
     return await new Promise<boolean>((resolve) => {
       const source = ctx.createBufferSource();
@@ -359,13 +601,14 @@ async function playViaWebAudio(
       currentBufferSource = source;
 
       onSpeakingChange(true);
-      onLevel(0.7);
+      startLevelPulse(seq, onLevel);
 
       source.onended = () => {
         if (currentBufferSource === source) {
           currentBufferSource = null;
         }
         if (seq === activeSpeakSeq) {
+          clearLevelTimer();
           onLevel(0);
           onSpeakingChange(false);
         }
@@ -379,7 +622,6 @@ async function playViaWebAudio(
   }
 }
 
-/** Fallback: play WAV via the single pre-unlocked reusable <audio> element. */
 async function playViaPersistentElement(
   bytes: Uint8Array,
   mimeType: string,
@@ -411,6 +653,7 @@ async function playViaPersistentElement(
         currentObjectUrl = null;
       }
       if (seq === activeSpeakSeq) {
+        clearLevelTimer();
         onLevel(0);
         onSpeakingChange(false);
       }
@@ -424,7 +667,7 @@ async function playViaPersistentElement(
         return;
       }
       onSpeakingChange(true);
-      onLevel(0.7);
+      startLevelPulse(seq, onLevel);
     };
     el.onended = () => cleanup(true);
     el.onerror = () => cleanup(false);
@@ -446,6 +689,12 @@ export interface SpeakOptions {
   onFallbackNotice?: (msg: string) => void;
 }
 
+/**
+ * Locked-voice TTS playback.
+ * Strictly uses the user's selected Boy or Girl voice profile from /api/tts.
+ * Never switches voice identities mid-conversation and never drops into
+ * browser speechSynthesis (which randomly changes voices across devices).
+ */
 export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
   const {
     text,
@@ -473,13 +722,8 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     return;
   }
 
-  // Instant browser voice only if user explicitly chose "Browser"
-  if (settings.voiceMode === 'browser') {
-    await speakWithBrowserFallback(text, expression, settings, onSpeakingChange, onLevel);
-    return;
-  }
+  const lockedVoiceMode: 'boy' | 'girl' = settings.voiceMode === 'girl' ? 'girl' : 'boy';
 
-  // Server voice chain: lively unlimited Buddy/Cartoon voice (retries once before ever using browser speech)
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -487,11 +731,15 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
-    let data: {audioBase64?: string; mimeType?: string; provider?: string} | null = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let data: {audioBase64?: string; mimeType?: string; provider?: string; voice?: string} | null =
+      null;
+
+    // Retry up to 3 times using the EXACT SAME locked voice profile (zero voice switching!)
+    for (let attempt = 0; attempt < 3; attempt++) {
       if (seq !== activeSpeakSeq) return;
       const controller = new AbortController();
-      const timeoutId = window.setTimeout(() => controller.abort(), 16000);
+      currentFetchAbort = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 19000);
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
@@ -501,7 +749,7 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
             text,
             style: speechStyle,
             expression,
-            voiceMode: settings.voiceMode,
+            voiceMode: lockedVoiceMode,
           }),
           signal: controller.signal,
         });
@@ -513,6 +761,7 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
           audioBase64?: string;
           mimeType?: string;
           provider?: string;
+          voice?: string;
         };
         if (!json.audioBase64) {
           throw new Error('No audio returned');
@@ -520,21 +769,24 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
         data = json;
         break;
       } catch (err) {
-        if (attempt === 1 || seq !== activeSpeakSeq) throw err;
-        await new Promise((r) => window.setTimeout(r, 350));
+        if (seq !== activeSpeakSeq) return;
+        if (attempt === 2) throw err;
+        await new Promise((r) => window.setTimeout(r, 320 * (attempt + 1)));
       } finally {
         clearTimeout(timeoutId);
+        if (currentFetchAbort === controller) {
+          currentFetchAbort = null;
+        }
       }
     }
 
     if (!data?.audioBase64 || seq !== activeSpeakSeq) return;
 
     const bytes = base64ToBytes(data.audioBase64);
-    const mimeType = data.mimeType || 'audio/wav';
+    const mimeType = data.mimeType || 'audio/mpeg';
 
     ensureMediaSession();
 
-    // When backgrounded/locked, prefer persistent <audio> so iOS/iPadOS keeps playback alive via MediaSession
     if (typeof document !== 'undefined' && document.hidden) {
       setMediaPlaybackState('playing');
       const playedElBg = await playViaPersistentElement(bytes, mimeType, seq, onSpeakingChange, onLevel);
@@ -556,21 +808,16 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
       if (seq === activeSpeakSeq) setMediaPlaybackState('none');
       return;
     }
-    setMediaPlaybackState('none');
 
-    const playedBrowser = await speakWithBrowserFallback(
-      text,
-      expression,
-      settings,
-      onSpeakingChange,
-      onLevel,
-    );
-    if (!playedBrowser && seq === activeSpeakSeq) {
-      onFallbackNotice?.('Tap Play under Smiley’s reply to unlock auto-play voice.');
-    }
+    setMediaPlaybackState('none');
+    onSpeakingChange(false);
+    onFallbackNotice?.('Tap once or press Replay under Smiley’s message to hear his voice.');
   } catch {
     if (seq !== activeSpeakSeq) return;
-    onFallbackNotice?.('Using backup voice for this reply.');
-    await speakWithBrowserFallback(text, expression, settings, onSpeakingChange, onLevel);
+    setMediaPlaybackState('none');
+    onSpeakingChange(false);
+    onFallbackNotice?.(
+      `Voice paused for a moment — tap Replay to play again (${lockedVoiceMode === 'girl' ? 'Girl' : 'Boy'} voice stayed locked).`,
+    );
   }
 }

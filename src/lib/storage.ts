@@ -45,10 +45,8 @@ export const DEFAULT_STATE: CompanionState = {
   currentActivity: 'Hanging out',
   voiceSettings: {
     autoSpeak: true,
-    voiceMode: 'ai',
+    voiceMode: 'boy',
     sfxEnabled: true,
-    browserPitch: 1.08,
-    browserRate: 1.02,
   },
   buddyName: 'Smiley',
   buddyColor: '#0CA4FD',
@@ -91,8 +89,13 @@ export function loadCompanionState(): CompanionState {
       currentExpression: parsed.currentExpression || DEFAULT_STATE.currentExpression,
       currentActivity: parsed.currentActivity || DEFAULT_STATE.currentActivity,
       voiceSettings: {
-        ...DEFAULT_STATE.voiceSettings,
-        ...(parsed.voiceSettings || {}),
+        autoSpeak: parsed.voiceSettings?.autoSpeak !== false,
+        voiceMode:
+          (parsed.voiceSettings?.voiceMode as string) === 'girl' ||
+          (parsed.voiceSettings?.voiceMode as string) === 'cartoon'
+            ? 'girl'
+            : 'boy',
+        sfxEnabled: parsed.voiceSettings?.sfxEnabled !== false,
       },
       buddyName: parsed.buddyName || DEFAULT_STATE.buddyName,
       buddyColor: parsed.buddyColor || DEFAULT_STATE.buddyColor,
