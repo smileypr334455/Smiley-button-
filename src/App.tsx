@@ -168,7 +168,7 @@ export default function App() {
 
   // Screen / camera state
   const [mediaMode, setMediaMode] = useState<'none' | 'screen' | 'camera'>('none');
-  const [autoIntervalSec, setAutoIntervalSec] = useState<number>(0);
+  const [autoIntervalSec, setAutoIntervalSec] = useState<number>(6);
   const [movieMode, setMovieMode] = useState<boolean>(true);
   const [movieSensitivity, setMovieSensitivity] = useState<MovieSensitivity>('normal');
   const [isAnalyzingScreen, setIsAnalyzingScreen] = useState(false);
@@ -180,6 +180,7 @@ export default function App() {
 
   const streamRef = useRef<MediaStream | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const bgVideoRef = useRef<HTMLVideoElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -300,7 +301,20 @@ export default function App() {
       vid.srcObject = streamRef.current;
       vid.play().catch(() => {});
     }
+    const bgVid = bgVideoRef.current;
+    if (bgVid && streamRef.current && bgVid.srcObject !== streamRef.current) {
+      bgVid.srcObject = streamRef.current;
+      bgVid.play().catch(() => {});
+    }
   }, [tab, mediaMode]);
+
+  const getLiveVideoEl = useCallback((): HTMLVideoElement | null => {
+    const bg = bgVideoRef.current;
+    if (bg && bg.videoWidth > 0 && bg.videoHeight > 0) return bg;
+    const prev = previewVideoRef.current;
+    if (prev && prev.videoWidth > 0 && prev.videoHeight > 0) return prev;
+    return bg || prev || null;
+  }, []);
 
   const showTransientNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -328,6 +342,9 @@ export default function App() {
     }
     if (previewVideoRef.current) {
       previewVideoRef.current.srcObject = null;
+    }
+    if (bgVideoRef.current) {
+      bgVideoRef.current.srcObject = null;
     }
     setMediaMode('none');
   }, []);
@@ -544,7 +561,7 @@ export default function App() {
         messages: [...prev.messages, userMsg],
       }));
       setIsThinking(true);
-      if (tabRef.current !== 'play') {
+      if (tabRef.current !== 'play' && tabRef.current !== 'screen') {
         setTab('hangout');
       }
 
@@ -592,6 +609,15 @@ export default function App() {
         effectiveReactionHint = gameContextParts;
       }
 
+      // Attach a live frame from the shared screen/camera so Smiley ALWAYS sees what's on screen when chatting!
+      let liveFrame: {full: string; thumb: string} | null = null;
+      if (streamRef.current) {
+        const liveVid = getLiveVideoEl();
+        if (liveVid) {
+          liveFrame = captureVideoFrame(liveVid, 640);
+        }
+      }
+
       try {
         const res = await fetch('/api/chat', {
           method: 'POST',
@@ -602,6 +628,9 @@ export default function App() {
             reactionHint: effectiveReactionHint,
             buddyName: stateRef.current.buddyName || 'Smiley',
             ...(optionalObsessionHint ? {dailyObsession: optionalObsessionHint} : {}),
+            ...(liveFrame
+              ? {screenFrameBase64: liveFrame.full, screenMimeType: 'image/jpeg'}
+              : {}),
             context: buildPayloadContext(),
           }),
         });
@@ -895,19 +924,24 @@ export default function App() {
         };
       }
 
+      if (bgVideoRef.current) {
+        bgVideoRef.current.srcObject = stream;
+        await bgVideoRef.current.play().catch(() => {});
+      }
       if (previewVideoRef.current) {
         previewVideoRef.current.srcObject = stream;
         await previewVideoRef.current.play().catch(() => {});
       }
 
       window.setTimeout(() => {
-        if (previewVideoRef.current && streamRef.current) {
-          const snap = captureVideoFrame(previewVideoRef.current);
+        const liveVid = getLiveVideoEl();
+        if (liveVid && streamRef.current) {
+          const snap = captureVideoFrame(liveVid);
           if (snap) {
             analyzeImageBase64(snap.full, snap.thumb, 'screen', 'I just shared my screen!');
           }
         }
-      }, 700);
+      }, 650);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (/denied|cancel|abort/i.test(msg)) {
@@ -933,6 +967,10 @@ export default function App() {
 
       const track = stream.getVideoTracks()[0];
       if (track) track.onended = () => stopMedia();
+      if (bgVideoRef.current) {
+        bgVideoRef.current.srcObject = stream;
+        await bgVideoRef.current.play().catch(() => {});
+      }
       if (previewVideoRef.current) {
         previewVideoRef.current.srcObject = stream;
         await previewVideoRef.current.play().catch(() => {});
@@ -944,15 +982,16 @@ export default function App() {
 
   const handleLookNow = useCallback(
     (note?: string) => {
-      if (!previewVideoRef.current || mediaMode === 'none') return;
-      const snap = captureVideoFrame(previewVideoRef.current);
+      const liveVid = getLiveVideoEl();
+      if (!liveVid || mediaMode === 'none') return;
+      const snap = captureVideoFrame(liveVid);
       if (!snap) {
         setScreenError('Almost ready—tap again in a second!');
         return;
       }
       analyzeImageBase64(snap.full, snap.thumb, mediaMode, note);
     },
-    [analyzeImageBase64, mediaMode],
+    [analyzeImageBase64, getLiveVideoEl, mediaMode],
   );
 
   useEffect(() => {
@@ -962,9 +1001,12 @@ export default function App() {
     }
     if (mediaMode !== 'none' && autoIntervalSec > 0) {
       autoTimerRef.current = window.setInterval(() => {
-        if (!document.hidden && previewVideoRef.current) {
-          const snap = captureVideoFrame(previewVideoRef.current);
-          if (snap) analyzeImageBase64(snap.full, snap.thumb, mediaMode);
+        if (mediaMode === 'camera' && document.hidden) return;
+        if (isAnalyzingScreenRef.current || isSpeakingRef.current || isThinkingRef.current) return;
+        const liveVid = getLiveVideoEl();
+        if (liveVid) {
+          const snap = captureVideoFrame(liveVid, 720);
+          if (snap) analyzeImageBase64(snap.full, snap.thumb, mediaMode, undefined, {autoReact: true});
         }
       }, autoIntervalSec * 1000);
     }
@@ -974,24 +1016,24 @@ export default function App() {
         autoTimerRef.current = null;
       }
     };
-  }, [autoIntervalSec, analyzeImageBase64, mediaMode]);
+  }, [autoIntervalSec, analyzeImageBase64, getLiveVideoEl, mediaMode]);
 
-  // Smart Movie & Screen Auto-React: watches visual changes (even on Home Screen!) AND movie audio peaks
+  // Smart Movie & Screen Auto-React: watches visual changes continuously (even across tabs & other apps!) via Web Worker ticker
   useEffect(() => {
     if (mediaMode === 'none' || !movieMode) {
       prevTinyFrameRef.current = null;
       return;
     }
 
-    const threshold = movieSensitivity === 'hype' ? 8 : movieSensitivity === 'chill' ? 22 : 12;
-    const cooldownMs = movieSensitivity === 'hype' ? 6000 : movieSensitivity === 'chill' ? 16000 : 9000;
+    const threshold = movieSensitivity === 'hype' ? 7 : movieSensitivity === 'chill' ? 18 : 10;
+    const cooldownMs = movieSensitivity === 'hype' ? 5000 : movieSensitivity === 'chill' ? 13000 : 7000;
     const audioPeakThreshold = movieSensitivity === 'hype' ? 42 : movieSensitivity === 'chill' ? 82 : 60;
     const freqBuf = new Uint8Array(128);
 
-    const timer = window.setInterval(() => {
-      const video = previewVideoRef.current;
+    const checkLiveFrame = () => {
+      const video = getLiveVideoEl();
       if (!video || !video.videoWidth || !video.videoHeight) return;
-      // Only skip while hidden for camera; KEEP watching shared screen on Home Screen / other apps!
+      // Only skip while hidden for camera; KEEP watching shared screen across tabs & other apps!
       if (mediaMode === 'camera' && document.hidden) return;
       if (isAnalyzingScreenRef.current || isSpeakingRef.current || isThinkingRef.current) return;
 
@@ -1042,10 +1084,29 @@ export default function App() {
           analyzeImageBase64(snap.full, snap.thumb, mediaMode, undefined, {autoReact: true});
         }
       }
-    }, 2000);
+    };
 
-    return () => clearInterval(timer);
-  }, [analyzeImageBase64, mediaMode, movieMode, movieSensitivity]);
+    // Unthrottled Blob Web Worker ticker so live screen watching keeps running when you leave the tab
+    let worker: Worker | null = null;
+    let fallbackTimer: number | null = null;
+    try {
+      const code = `const id = setInterval(() => postMessage('t'), 1800); self.onmessage = () => clearInterval(id);`;
+      const blobUrl = URL.createObjectURL(new Blob([code], {type: 'application/javascript'}));
+      worker = new Worker(blobUrl);
+      worker.onmessage = checkLiveFrame;
+      URL.revokeObjectURL(blobUrl);
+    } catch {
+      fallbackTimer = window.setInterval(checkLiveFrame, 1800);
+    }
+
+    return () => {
+      if (worker) {
+        worker.postMessage('stop');
+        worker.terminate();
+      }
+      if (fallbackTimer !== null) clearInterval(fallbackTimer);
+    };
+  }, [analyzeImageBase64, getLiveVideoEl, mediaMode, movieMode, movieSensitivity]);
 
   useEffect(() => {
     const onVisibility = () => {
@@ -2195,6 +2256,15 @@ export default function App() {
           <span>Offline right now</span>
         </div>
       )}
+      {/* Always-mounted offscreen video so live screen sharing NEVER stops when switching tabs or chatting */}
+      <video
+        ref={bgVideoRef}
+        autoPlay
+        playsInline
+        muted
+        aria-hidden="true"
+        className="pointer-events-none fixed -left-10 -top-10 w-px h-px opacity-0"
+      />
     </div>
   );
 }

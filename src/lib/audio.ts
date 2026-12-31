@@ -2,6 +2,7 @@ import type {Expression, SfxType, VoiceSettings} from '../types';
 
 let sharedAudioCtx: AudioContext | null = null;
 let currentBufferSource: AudioBufferSourceNode | null = null;
+let streamSources: AudioBufferSourceNode[] = [];
 let persistentAudioEl: HTMLAudioElement | null = null;
 let currentObjectUrl: string | null = null;
 let currentFetchAbort: AbortController | null = null;
@@ -156,6 +157,19 @@ export function stopAllSpeech(onLevel?: (level: number) => void): void {
       // Ignore already stopped source
     }
     currentBufferSource = null;
+  }
+
+  if (streamSources.length > 0) {
+    for (const s of streamSources) {
+      try {
+        s.onended = null;
+        s.stop();
+        s.disconnect();
+      } catch {
+        // Ignore already stopped source
+      }
+    }
+    streamSources = [];
   }
 
   if (persistentAudioEl) {
@@ -689,11 +703,139 @@ export interface SpeakOptions {
   onFallbackNotice?: (msg: string) => void;
 }
 
+async function playViaTtsStream(opts: {
+  text: string;
+  expression: Expression;
+  speechStyle?: string;
+  voiceMode: 'boy' | 'girl';
+  headers: Record<string, string>;
+  seq: number;
+  onSpeakingChange: (speaking: boolean) => void;
+  onLevel: (level: number) => void;
+}): Promise<boolean> {
+  const {text, expression, speechStyle, voiceMode, headers, seq, onSpeakingChange, onLevel} = opts;
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  if (ctx.state === 'suspended') {
+    await ctx.resume().catch(() => {});
+  }
+  if (ctx.state !== 'running') return false;
+
+  const controller = new AbortController();
+  currentFetchAbort = controller;
+  const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+
+  try {
+    const res = await fetch('/api/tts/stream', {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify({
+        text,
+        style: speechStyle,
+        expression,
+        voiceMode,
+      }),
+      signal: controller.signal,
+    });
+    if (seq !== activeSpeakSeq) return true;
+    if (!res.ok) return false;
+
+    const audioFormat = res.headers.get('X-Audio-Format') || '';
+    if (audioFormat !== 'pcm16') {
+      // Cached complete WAV returned immediately!
+      const buf = await res.arrayBuffer();
+      if (seq !== activeSpeakSeq) return true;
+      if (buf.byteLength < 64) return false;
+      ensureMediaSession();
+      setMediaPlaybackState('playing');
+      return await playViaWebAudio(new Uint8Array(buf), seq, onSpeakingChange, onLevel);
+    }
+
+    if (!res.body) return false;
+    const sampleRate = Number(res.headers.get('X-Sample-Rate') || '24000') || 24000;
+    const reader = res.body.getReader();
+    let carry = new Uint8Array(0);
+    let nextPlayAt = ctx.currentTime + 0.04;
+    let started = false;
+
+    while (true) {
+      const {done, value} = await reader.read();
+      if (seq !== activeSpeakSeq) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore
+        }
+        return true;
+      }
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      const merged = new Uint8Array(carry.byteLength + value.byteLength);
+      merged.set(carry, 0);
+      merged.set(value, carry.byteLength);
+      const usableLen = merged.byteLength - (merged.byteLength % 2);
+      carry = merged.slice(usableLen);
+      if (usableLen < 2) continue;
+
+      const sampleCount = usableLen / 2;
+      const view = new DataView(merged.buffer, merged.byteOffset, usableLen);
+      const audioBuf = ctx.createBuffer(1, sampleCount, sampleRate);
+      const ch = audioBuf.getChannelData(0);
+      for (let i = 0; i < sampleCount; i++) {
+        ch[i] = view.getInt16(i * 2, true) / 32768;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.01, nextPlayAt);
+      src.start(startAt);
+      nextPlayAt = startAt + audioBuf.duration;
+      streamSources.push(src);
+
+      src.onended = () => {
+        streamSources = streamSources.filter((s) => s !== src);
+      };
+
+      if (!started) {
+        started = true;
+        ensureMediaSession();
+        setMediaPlaybackState('playing');
+        onSpeakingChange(true);
+        startLevelPulse(seq, onLevel);
+      }
+    }
+
+    if (!started) return false;
+
+    // Wait cleanly until the final scheduled PCM chunk finishes playing
+    const waitMs = Math.max(0, (nextPlayAt - ctx.currentTime) * 1000);
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, waitMs + 30);
+    });
+    if (seq === activeSpeakSeq) {
+      clearLevelTimer();
+      onLevel(0);
+      onSpeakingChange(false);
+      setMediaPlaybackState('none');
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+    if (currentFetchAbort === controller) {
+      currentFetchAbort = null;
+    }
+  }
+}
+
 /**
  * Locked-voice TTS playback.
- * Strictly uses the user's selected Boy or Girl voice profile from /api/tts.
- * Never switches voice identities mid-conversation and never drops into
- * browser speechSynthesis (which randomly changes voices across devices).
+ * Streams raw PCM first for near-instant speech startup (~0.5–1s), falling back
+ * to cached/unary /api/tts with the EXACT SAME locked Boy or Girl voice profile.
  */
 export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
   const {
@@ -731,15 +873,30 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     };
     if (authToken) headers.Authorization = `Bearer ${authToken}`;
 
+    // Fast path: progressive streaming PCM (starts speaking on the very first chunk!)
+    if (typeof document === 'undefined' || !document.hidden) {
+      const streamed = await playViaTtsStream({
+        text,
+        expression,
+        speechStyle,
+        voiceMode: lockedVoiceMode,
+        headers,
+        seq,
+        onSpeakingChange,
+        onLevel,
+      });
+      if (streamed || seq !== activeSpeakSeq) return;
+    }
+
     let data: {audioBase64?: string; mimeType?: string; provider?: string; voice?: string} | null =
       null;
 
-    // Retry up to 3 times using the EXACT SAME locked voice profile (zero voice switching!)
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // Fallback: unary /api/tts with the EXACT SAME locked voice profile (faster timeouts!)
+    for (let attempt = 0; attempt < 2; attempt++) {
       if (seq !== activeSpeakSeq) return;
       const controller = new AbortController();
       currentFetchAbort = controller;
-      const timeoutId = window.setTimeout(() => controller.abort(), 19000);
+      const timeoutId = window.setTimeout(() => controller.abort(), 9500);
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
@@ -770,8 +927,8 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
         break;
       } catch (err) {
         if (seq !== activeSpeakSeq) return;
-        if (attempt === 2) throw err;
-        await new Promise((r) => window.setTimeout(r, 320 * (attempt + 1)));
+        if (attempt === 1) throw err;
+        await new Promise((r) => window.setTimeout(r, 200));
       } finally {
         clearTimeout(timeoutId);
         if (currentFetchAbort === controller) {

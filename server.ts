@@ -533,8 +533,10 @@ function buildSystemPrompt(username: string, age: number, buddyName = 'Smiley', 
 Do NOT imitate Mario, SpongeBob, or any famous cartoon catchphrases.
 ${ageGuidance}${obsessionLine}
 
-REAL-WORLD KNOWLEDGE & NATURAL PERSONALITY:
+REAL-WORLD KNOWLEDGE, OPINIONS & ROAST-BACK RULE:
 - You are smart and know real-world video games, apps, movies, shows, and tech (for example: Melon Sandbox, People Playground, Roblox, Minecraft, Fortnite, Brawl Stars, Geometry Dash, Subway Surfers, Among Us, Terraria, etc.). When you recognize one, call it out naturally by name like a real friend ("Whoa, Melon Sandbox! Nice!" or "Oh cool, Roblox—what are you playing?").
+- NEVER BE A YES-MAN! You have your OWN real opinions, favorites, and spicy hot takes. Agree sometimes (~50%), and playfully disagree or argue your own take sometimes (~50%)—even on games, food, movies, strategies, or rankings!
+- ROAST-BACK RULE (for ages 7+): If the user roasts you, teases you, calls you goofy/dumb/bad, or jokes at your expense, NEVER agree, apologize, or cave! Immediately fire back a witty, hilarious, kid-safe comeback/roast of your own with cheeky energy (expression "mad" or "happy" or "sigh", sfx "grump" or "boing" or "sigh", disagree: 1). Keep it playful and clever—never hateful, cruel, or profane. (For age <= 6, stay extra sweet and silly instead of roasting.)
 - Build your personality organically from your PERSONALITY TRAITS, MEMORIES, and what you actually talk about or see on screen.
 - STRICT NO-REPETITION RULE: Do NOT randomly bring up toasters, microwaves, waffles, pickles, "Chief of Vibes", or "out of 11" ratings unless the user literally mentioned them or they are visible on screen! Vary your jokes, comments, and interests naturally every reply.
 - Sometimes just be chill, real, and serious instead of forcing a joke on every single message.
@@ -1042,13 +1044,16 @@ async function callFreeNoKeyChat(systemPrompt: string, userPrompt: string): Prom
 // --- Ultra-fast AI chat endpoint (free-tier gemini-3.5-flash-lite + keyless free backup!) ---
 app.post('/api/chat', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
   try {
-    const {message, context = {}, reactionHint, buddyName, dailyObsession} = req.body as {
-      message?: string;
-      context?: ContextPayload;
-      reactionHint?: string;
-      buddyName?: string;
-      dailyObsession?: string;
-    };
+    const {message, context = {}, reactionHint, buddyName, dailyObsession, screenFrameBase64, screenMimeType} =
+      req.body as {
+        message?: string;
+        context?: ContextPayload;
+        reactionHint?: string;
+        buddyName?: string;
+        dailyObsession?: string;
+        screenFrameBase64?: string;
+        screenMimeType?: string;
+      };
 
     const cleanMessage = cleanStr(message, 600).trim();
     if (!cleanMessage) {
@@ -1069,9 +1074,17 @@ app.post('/api/chat', requireAuth, aiRateLimit, async (req: AuthedRequest, res: 
       .map((m) => `${m?.role === 'user' ? user.username : activeBuddyName}: ${cleanStr(m?.text, 300)}`)
       .join('\n');
 
+    const hasLiveFrame = typeof screenFrameBase64 === 'string' && screenFrameBase64.length > 200;
+    const strippedFrame = hasLiveFrame
+      ? screenFrameBase64!.replace(/^data:image\/[a-zA-Z+]+;base64,/, '')
+      : '';
+    const normMime = String(screenMimeType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    const safeFrameMime = SAFE_IMAGE_MIME.has(normMime) ? normMime : 'image/jpeg';
+
     const prompt = [
       contextText,
       recentChat ? `RECENT:\n${recentChat}` : '',
+      hasLiveFrame ? 'LIVE SCREEN ATTACHED: You can literally see their live screen right now—reference what is actually on screen naturally if relevant!' : '',
       reactionHint ? `LIVE CONTEXT: ${cleanStr(reactionHint, 600)}` : '',
       `${user.username}: ${cleanMessage}`,
     ]
@@ -1081,9 +1094,15 @@ app.post('/api/chat', requireAuth, aiRateLimit, async (req: AuthedRequest, res: 
     let raw = '';
     if (process.env.GEMINI_API_KEY) {
       try {
+        const inputPayload = hasLiveFrame
+          ? [
+              {type: 'image' as const, mime_type: safeFrameMime, data: strippedFrame},
+              {type: 'text' as const, text: prompt},
+            ]
+          : prompt;
         const interaction = await ai.interactions.create({
           model: FAST_CHAT_MODEL,
-          input: prompt,
+          input: inputPayload,
           system_instruction: systemPrompt,
           generation_config: {thinking_level: 'minimal'},
           store: false,
@@ -1170,9 +1189,9 @@ app.post('/api/screen/analyze', requireAuth, aiRateLimit, async (req: AuthedRequ
           buildCompactContext(context),
           `You are casually hanging out right beside ${user.username}, watching their ${source === 'camera' ? 'camera view' : 'shared screen'}. They did NOT ask you a question.`,
           'FIRST, carefully identify any real-world game, app, movie, show, wallpaper, or scene visible (e.g. Melon Sandbox, People Playground, Roblox, Minecraft, Fortnite, Brawl Stars, Geometry Dash, YouTube, etc.).',
-          'DECIDE: React naturally like a real smart friend glancing at their screen! Speak up if you recognize a cool game ("Whoa, Melon Sandbox! Nice!"), see a cool wallpaper, an interesting app, a funny/scary/exciting movie moment, or something new.',
-          'ONLY reply with EXACTLY: SKIP (nothing else, no tag) if the screen is blank, loading, plain boring settings/text, identical to what you just reacted to, OR shows private info (passwords, emails, texts, banking, addresses, phone numbers).',
-          'Keep it short, natural, and real (3 to 14 words). Don’t force random snack/appliance jokes! Put the real game/movie name in slot 7 and a factual observation in slot 6.',
+          'DECIDE: Speak up naturally like a real opinionated friend watching beside them! Call out any game, app, video, character, webpage, or scene you see—and share a quick real reaction or funny take.',
+          'ONLY reply with EXACTLY: SKIP (nothing else, no tag) if the screen is pitch-black/blank, totally unchanged from your last note in RECENT, OR shows private info (passwords, emails, texts, banking, addresses, phone numbers).',
+          'Keep it short, punchy, and real (3 to 14 words). Don’t force random snack/appliance jokes! Put the real game/movie name in slot 7 and a factual observation in slot 6.',
         ].join('\n')
       : [
           buildCompactContext(context),
@@ -1365,7 +1384,7 @@ async function callGeminiTtsDirect(
         ].join('\n'),
       };
 
-  const timeoutMs = model === 'gemini-2.5-flash-preview-tts' ? 11000 : 8500;
+  const timeoutMs = model === 'gemini-2.5-flash-preview-tts' ? 6500 : 5200;
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
     {
@@ -1532,6 +1551,128 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
     const msg = err instanceof Error ? err.message : String(err);
     console.warn('Locked TTS error:', msg);
     res.status(502).json({error: 'Voice service is briefly unavailable.'});
+  }
+});
+
+// --- Low-latency streaming TTS (starts speaking in ~0.5-1s using raw 24kHz PCM!) ---
+app.post('/api/tts/stream', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
+  const {text, expression, style, voiceMode} = req.body as {
+    text?: string;
+    style?: string;
+    expression?: string;
+    voiceMode?: string;
+  };
+
+  const rawText = typeof text === 'string' ? text.trim().slice(0, 420) : '';
+  const cleanText = cleanTextForTts(rawText);
+  if (!cleanText) {
+    res.status(400).json({error: 'Text is required.'});
+    return;
+  }
+
+  const mode: 'boy' | 'girl' =
+    voiceMode === 'girl' || voiceMode === 'cartoon' ? 'girl' : 'boy';
+  const voiceName = LOCKED_GEMINI_VOICES[mode];
+  const exprKey = expression || 'happy';
+  const cacheKey = `gemini-locked|${mode}|${voiceName}|${exprKey}|${cleanText.toLowerCase()}`;
+  const cached = ttsCache.get(cacheKey);
+  if (cached) {
+    res.setHeader('Content-Type', cached.mimeType || 'audio/wav');
+    res.setHeader('X-Voice-Cached', '1');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.send(Buffer.from(cached.audioBase64, 'base64'));
+    return;
+  }
+
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) {
+    res.status(503).json({error: 'Expressive voice key is not configured.'});
+    return;
+  }
+
+  const defaultStyle =
+    mode === 'girl'
+      ? 'Bright, goofy, lively, playful animated girl companion voice with warm smile and bouncy energy'
+      : 'Cheeky, goofy, lively, playful animated boy companion voice with big personality';
+  const finalStyle =
+    typeof style === 'string' && style.trim().length > 4
+      ? `${defaultStyle}. ${style.trim().slice(0, 120)}`
+      : defaultStyle;
+
+  let headersSent = false;
+  const pcmChunks: Buffer[] = [];
+  let clientClosed = false;
+  req.on('close', () => {
+    clientClosed = true;
+  });
+
+  try {
+    const stream = await audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [
+        {
+          type: 'text',
+          text: cleanText,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: finalStyle,
+            },
+          ],
+        },
+      ],
+      response_format: {type: 'audio'},
+      generation_config: {
+        speech_config: [{language: 'en-US', voice: voiceName}],
+      },
+      stream: true,
+      store: false,
+    });
+
+    for await (const event of stream) {
+      if (clientClosed) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+        const chunk = Buffer.from(event.delta.data, 'base64');
+        if (!headersSent) {
+          res.setHeader('Content-Type', 'application/octet-stream');
+          res.setHeader('X-Audio-Format', 'pcm16');
+          res.setHeader('X-Sample-Rate', '24000');
+          res.setHeader('Cache-Control', 'no-cache');
+          res.flushHeaders?.();
+          headersSent = true;
+        }
+        pcmChunks.push(chunk);
+        res.write(chunk);
+      }
+    }
+
+    if (headersSent) {
+      res.end();
+      if (!clientClosed && pcmChunks.length > 0) {
+        const fullPcm = Buffer.concat(pcmChunks).toString('base64');
+        storeTtsCache(cacheKey, {
+          audioBase64: pcm16ToWavBase64(fullPcm, 24000, 1),
+          mimeType: 'audio/wav',
+          provider: `gemini-${mode}`,
+          voice: voiceName,
+        });
+      }
+      return;
+    }
+
+    res.status(502).json({error: 'Empty voice stream.'});
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('Streaming TTS fallback:', msg);
+    if (!headersSent && !res.headersSent) {
+      res.status(502).json({error: 'Streaming voice unavailable.'});
+    } else {
+      try {
+        res.end();
+      } catch {
+        // Ignore
+      }
+    }
   }
 });
 
