@@ -125,6 +125,22 @@ export function ScreenPanel({
         </div>
       )}
 
+      {typeof window !== 'undefined' &&
+        (() => {
+          try {
+            return window.self !== window.top;
+          } catch {
+            return true;
+          }
+        })() &&
+        mediaMode === 'none' &&
+        !screenError &&
+        capabilities.platform !== 'iphone' && (
+          <div className="p-3.5 rounded-2xl bg-[#EEF7FB] border border-[#C6E2EE] text-xs text-[#245264]">
+            Tip: Inside an embedded preview frame, some browsers block live screen sharing. If clicking <strong>Share screen</strong> doesn&apos;t open the picker, open the app in its own browser tab—or use <strong>Live camera</strong> / <strong>Upload screenshot</strong> right here!
+          </div>
+        )}
+
       {/* Action controls */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {mediaMode === 'screen' ? (

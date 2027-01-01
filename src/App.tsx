@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Coins,
   Gamepad2,
+  Home,
   MessageCircle,
   MessageSquareText,
   Mic,
@@ -22,8 +23,10 @@ import {
 } from 'lucide-react';
 import type {
   AppTab,
+  BodyMotion,
   ChatMessage,
   CompanionState,
+  CustomAccessory,
   Expression,
   ScreenObservation,
   SfxType,
@@ -38,7 +41,6 @@ import {
   makeId,
 } from './lib/storage';
 import {
-  HAT_CATALOG,
   ROOM_THEMES,
   SECRET_JOKES,
   getDailyObsession,
@@ -47,6 +49,7 @@ import {
   sanitizeBuddyName,
 } from './lib/catalog';
 import {detectDeviceCapabilities} from './lib/device';
+import {getVoicePreset} from './lib/voiceCatalog';
 import {playCartoonSfx, speakAsBloop, stopAllSpeech, unlockAudioForIOS} from './lib/audio';
 import {useOnlineStatus} from './hooks/usePWAInstall';
 import {
@@ -66,11 +69,41 @@ import {MemoryPanel} from './components/MemoryPanel';
 import {DeviceGuidePanel} from './components/DeviceGuidePanel';
 import {PlayroomPanel, type PlayroomHandle} from './components/PlayroomPanel';
 import {ShopPanel} from './components/ShopPanel';
+import {CommunityRoomPanel} from './components/CommunityRoomPanel';
 import {FloatingMiniBuddy} from './components/FloatingMiniBuddy';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {AuthScreen} from './components/AuthScreen';
 import {SmileyBackdrop} from './components/SmileyBackdrop';
 import {useSmileyPip} from './hooks/useSmileyPip';
+import {useCommunitySocket} from './hooks/useCommunitySocket';
+import {hasProfanity} from './lib/profanity';
+
+const AUTH_TOKEN_KEY = 'sb_auth_token';
+const LAST_USERNAME_KEY = 'sb_last_username';
+
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Ignore private-browsing storage restrictions
+  }
+}
+
+function removeStorage(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore private-browsing storage restrictions
+  }
+}
 
 interface SpeechRecognitionInstance {
   lang: string;
@@ -148,6 +181,8 @@ export default function App() {
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isCheckingSession, setIsCheckingSession] = useState(true);
+  const [guestSecondsLeft, setGuestSecondsLeft] = useState<number | null>(null);
+  const [showGuestUpgrade, setShowGuestUpgrade] = useState(false);
   const [state, setState] = useState<CompanionState>(DEFAULT_STATE);
 
   const [tab, setTab] = useState<AppTab>('hangout');
@@ -177,6 +212,7 @@ export default function App() {
 
   const capabilities = useMemo(() => detectDeviceCapabilities(), []);
   const isOnline = useOnlineStatus();
+  const community = useCommunitySocket(authToken);
 
   const streamRef = useRef<MediaStream | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -193,6 +229,8 @@ export default function App() {
   const restartMicTimerRef = useRef<number | null>(null);
   const isSpeakingRef = useRef(false);
   const isThinkingRef = useRef(false);
+  const chatSeqRef = useRef(0);
+  const chatAbortRef = useRef<AbortController | null>(null);
   const isListeningRef = useRef(false);
   const isAnalyzingScreenRef = useRef(false);
   const prevTinyFrameRef = useRef<Uint8Array | null>(null);
@@ -205,6 +243,9 @@ export default function App() {
   const saveTimerRef = useRef<number | null>(null);
   const skipNextSaveRef = useRef(false);
   const tabRef = useRef<AppTab>('hangout');
+  const communityRef = useRef(community);
+  communityRef.current = community;
+  const lastHeardCoopIdRef = useRef<string | null>(null);
   const playroomHandleRef = useRef<PlayroomHandle | null>(null);
   const infiniteWorldRef = useRef<InfiniteWorldHandle | null>(null);
 
@@ -228,22 +269,36 @@ export default function App() {
     };
   }, []);
 
-  // Auto-restore remembered session from secure HttpOnly cookie on page load
+  // Auto-restore remembered session from secure HttpOnly cookie OR saved device token
   useEffect(() => {
     let active = true;
+    const savedToken = readStorage(AUTH_TOKEN_KEY);
+    const headers: Record<string, string> = {'X-Requested-With': 'SmileyBuddy'};
+    if (savedToken) {
+      headers.Authorization = `Bearer ${savedToken}`;
+    }
     fetch('/api/auth/session', {
       method: 'GET',
       credentials: 'include',
-      headers: {'X-Requested-With': 'SmileyBuddy'},
+      headers,
     })
       .then(async (res) => {
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (res.status === 401 && savedToken) {
+            removeStorage(AUTH_TOKEN_KEY);
+          }
+          return;
+        }
         const data = (await res.json()) as {
           token?: string;
           user?: UserProfile;
           memory?: CompanionState;
         };
         if (active && data.token && data.user && data.memory) {
+          writeStorage(AUTH_TOKEN_KEY, data.token);
+          if (!data.user.isGuest && data.user.username) {
+            writeStorage(LAST_USERNAME_KEY, data.user.username);
+          }
           skipNextSaveRef.current = true;
           setAuthToken(data.token);
           setUser(data.user);
@@ -260,6 +315,25 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  // Track remaining guest trial time and prompt account creation when time runs out
+  useEffect(() => {
+    if (!user?.isGuest || typeof user.guestExpiresAt !== 'number') {
+      setGuestSecondsLeft(null);
+      setShowGuestUpgrade(false);
+      return;
+    }
+    const update = () => {
+      const rem = Math.max(0, Math.ceil((user.guestExpiresAt! - Date.now()) / 1000));
+      setGuestSecondsLeft(rem);
+      if (rem === 0) {
+        setShowGuestUpgrade(true);
+      }
+    };
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [user?.isGuest, user?.guestExpiresAt]);
 
   // Debounced sync of the signed-in kid's memory to the server
   useEffect(() => {
@@ -322,6 +396,49 @@ export default function App() {
       setNotice((curr) => (curr === msg ? null : curr));
     }, 4500);
   }, []);
+
+  // When playing Co-op, speak incoming friend voice/chat messages out loud on this device!
+  useEffect(() => {
+    const ev = community.lastCoopSpeech;
+    if (!ev || ev.id === lastHeardCoopIdRef.current) return;
+    lastHeardCoopIdRef.current = ev.id;
+    const label = ev.source === 'voice' ? ' (voice)' : '';
+    showTransientNotice(`${ev.fromBuddyName} / ${ev.fromUsername}${label}: "${ev.text}"`);
+    if (
+      stateRef.current.voiceSettings.autoSpeak !== false &&
+      typeof window !== 'undefined' &&
+      'speechSynthesis' in window
+    ) {
+      try {
+        const synth = window.speechSynthesis;
+        const utter = new SpeechSynthesisUtterance(
+          `${ev.fromUsername} says: ${ev.text}`,
+        );
+        utter.rate = 1.02;
+        utter.pitch = 1.04;
+        utter.volume = 0.95;
+        const voices = synth.getVoices();
+        const pick =
+          voices.find((v) => /^en(-|_)/i.test(v.lang) && /natural|samantha|aria|google|alex/i.test(v.name)) ||
+          voices.find((v) => /^en(-|_)/i.test(v.lang));
+        if (pick) utter.voice = pick;
+        synth.speak(utter);
+      } catch {
+        // Ignore browser TTS unavailability
+      }
+    }
+  }, [community.lastCoopSpeech, showTransientNotice]);
+
+  // Surface server-side profanity blocks when outside the Community room tab
+  const clearModNoticeRef = useRef(community.clearModerationNotice);
+  clearModNoticeRef.current = community.clearModerationNotice;
+  useEffect(() => {
+    if (!community.moderationNotice) return;
+    if (tabRef.current !== 'community') {
+      showTransientNotice(community.moderationNotice);
+      clearModNoticeRef.current();
+    }
+  }, [community.moderationNotice, showTransientNotice]);
 
   const stopMedia = useCallback(() => {
     if (autoTimerRef.current !== null) {
@@ -427,6 +544,10 @@ export default function App() {
 
   const handleAuthenticated = useCallback(
     (token: string, profile: UserProfile, memory: CompanionState) => {
+      writeStorage(AUTH_TOKEN_KEY, token);
+      if (!profile.isGuest && profile.username) {
+        writeStorage(LAST_USERNAME_KEY, profile.username);
+      }
       skipNextSaveRef.current = true;
       setAuthToken(token);
       setUser(profile);
@@ -483,6 +604,7 @@ export default function App() {
         },
       }).catch(() => {});
     }
+    removeStorage(AUTH_TOKEN_KEY);
     setAuthToken(null);
     setUser(null);
     setState(DEFAULT_STATE);
@@ -547,6 +669,30 @@ export default function App() {
       const clean = text.trim();
       if (!clean || !tokenRef.current) return;
       unlockAudioForIOS();
+
+      // Block swears cleanly before storing, speaking, or relaying to a Co-op partner
+      if (hasProfanity(clean)) {
+        showTransientNotice('Please keep chat friendly — no swearing!');
+        return;
+      }
+
+      // If playing Co-op together, let your partner hear/see what you said (voice or chat)!
+      if (communityRef.current.activeCoopRoom) {
+        communityRef.current.sendCoopSpeech(clean, source);
+      }
+
+      // Cancel any older in-flight prompt so Smiley ALWAYS answers your newest message!
+      const reqSeq = ++chatSeqRef.current;
+      if (chatAbortRef.current) {
+        try {
+          chatAbortRef.current.abort();
+        } catch {
+          // Ignore
+        }
+        chatAbortRef.current = null;
+      }
+      stopAllSpeech(setAudioLevel);
+      setIsSpeaking(false);
 
       const userMsg: ChatMessage = {
         id: makeId(),
@@ -614,9 +760,13 @@ export default function App() {
       if (streamRef.current) {
         const liveVid = getLiveVideoEl();
         if (liveVid) {
-          liveFrame = captureVideoFrame(liveVid, 640);
+          liveFrame = captureVideoFrame(liveVid, 480);
         }
       }
+
+      const controller = new AbortController();
+      chatAbortRef.current = controller;
+      const fetchTimeout = window.setTimeout(() => controller.abort(), 12000);
 
       try {
         const res = await fetch('/api/chat', {
@@ -633,7 +783,13 @@ export default function App() {
               : {}),
             context: buildPayloadContext(),
           }),
+          signal: controller.signal,
         });
+        window.clearTimeout(fetchTimeout);
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
+        if (reqSeq !== chatSeqRef.current) return;
 
         const data = (await res.json()) as {
           error?: string;
@@ -647,7 +803,9 @@ export default function App() {
           moodLabel?: string;
           activityDetected?: string;
           prop?: string;
+          motion?: BodyMotion;
         };
+        if (reqSeq !== chatSeqRef.current) return;
 
         if (res.status === 401) {
           handleSignOut();
@@ -681,6 +839,10 @@ export default function App() {
               infiniteWorldRef.current?.triggerProp(post.propId, {silent: true});
             }
           }
+        }
+
+        if (tabRef.current !== 'play' && data.motion) {
+          infiniteWorldRef.current?.triggerMotion(data.motion, 2.8);
         }
 
         const bloopMsg: ChatMessage = {
@@ -728,8 +890,10 @@ export default function App() {
           };
         });
 
+        if (reqSeq !== chatSeqRef.current) return;
         setIsThinking(false);
         await speakReply(replyText, expr, data.speechStyle, data.sfx);
+        if (reqSeq !== chatSeqRef.current) return;
         if (handsFreeRef.current && !document.hidden && !isListeningRef.current) {
           clearRestartMicTimer();
           restartMicTimerRef.current = window.setTimeout(() => {
@@ -739,8 +903,20 @@ export default function App() {
           }, 380);
         }
       } catch (err) {
+        window.clearTimeout(fetchTimeout);
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null;
+        }
+        if (reqSeq !== chatSeqRef.current) return;
         setIsThinking(false);
-        showTransientNotice(err instanceof Error ? err.message : 'Oops! Try again.');
+        const isAbort = err instanceof Error && err.name === 'AbortError';
+        showTransientNotice(
+          isAbort
+            ? 'Smiley took too long to reply — try asking again!'
+            : err instanceof Error
+              ? err.message
+              : 'Oops! Try again.',
+        );
         if (handsFreeRef.current && !document.hidden) {
           clearRestartMicTimer();
           restartMicTimerRef.current = window.setTimeout(() => {
@@ -875,22 +1051,42 @@ export default function App() {
       return;
     }
 
+    const inIframe = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
     try {
-      stopMedia();
       let stream: MediaStream;
       try {
-        // Request screen/tab audio too so Smiley can hear big movie moments alongside you!
+        // Use clean simple constraints (some browsers/iPadOS reject frameRate objects inside getDisplayMedia)
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {frameRate: {ideal: 10, max: 15}},
+          video: true,
           audio: true,
         });
-      } catch {
-        // Graceful fallback if the browser/device refuses display audio
+      } catch (firstErr) {
+        const firstName = firstErr instanceof Error ? firstErr.name : '';
+        // Do NOT prompt a second time if the user cancelled or the browser/iframe blocked permission!
+        if (
+          firstName === 'NotAllowedError' ||
+          firstName === 'AbortError' ||
+          firstName === 'PermissionDeniedError' ||
+          firstName === 'SecurityError'
+        ) {
+          throw firstErr;
+        }
+        // Only retry without audio if display audio wasn't supported
         stream = await navigator.mediaDevices.getDisplayMedia({
-          video: {frameRate: {ideal: 10, max: 15}},
+          video: true,
           audio: false,
         });
       }
+
+      // Stop any previous share ONLY after the new stream is granted
+      stopMedia();
       streamRef.current = stream;
       setMediaMode('screen');
 
@@ -909,11 +1105,13 @@ export default function App() {
             src.connect(analyser);
             screenAudioCtxRef.current = actx;
             screenAnalyserRef.current = analyser;
-            showTransientNotice('Screen + movie audio connected! Smiley will react automatically.');
+            showTransientNotice('Screen + audio connected! Smiley is watching with you.');
           }
         } catch {
           // Audio analyser unavailable; visual watcher still runs
         }
+      } else {
+        showTransientNotice('Screen connected! Smiley is watching.');
       }
 
       const track = stream.getVideoTracks()[0];
@@ -924,33 +1122,57 @@ export default function App() {
         };
       }
 
-      if (bgVideoRef.current) {
-        bgVideoRef.current.srcObject = stream;
-        await bgVideoRef.current.play().catch(() => {});
-      }
-      if (previewVideoRef.current) {
-        previewVideoRef.current.srcObject = stream;
-        await previewVideoRef.current.play().catch(() => {});
-      }
+      const attachVideo = async (el: HTMLVideoElement | null) => {
+        if (!el) return;
+        el.srcObject = stream;
+        await el.play().catch(() => {});
+      };
+      await Promise.all([attachVideo(bgVideoRef.current), attachVideo(previewVideoRef.current)]);
 
-      window.setTimeout(() => {
+      // Wait for real video dimensions before capturing the first snapshot (max 2.5s)
+      let attempts = 0;
+      const tryFirstSnap = () => {
+        if (!streamRef.current || streamRef.current !== stream) return;
         const liveVid = getLiveVideoEl();
-        if (liveVid && streamRef.current) {
+        if (liveVid && liveVid.videoWidth > 0 && liveVid.videoHeight > 0) {
           const snap = captureVideoFrame(liveVid);
           if (snap) {
             analyzeImageBase64(snap.full, snap.thumb, 'screen', 'I just shared my screen!');
+            return;
           }
         }
-      }, 650);
+        attempts += 1;
+        if (attempts < 12) {
+          window.setTimeout(tryFirstSnap, 220);
+        }
+      };
+      window.setTimeout(tryFirstSnap, 250);
     } catch (err) {
+      const name = err instanceof Error ? err.name : '';
       const msg = err instanceof Error ? err.message : '';
-      if (/denied|cancel|abort/i.test(msg)) {
+      if (name === 'SecurityError' || /permissions policy|disallowed by permissions|display-capture/i.test(msg)) {
+        setScreenError(
+          'This preview window blocks live screen sharing. Open Smiley Buddy in its own full browser tab (or use Live Camera / Upload Screenshot right here)!',
+        );
+      } else if (name === 'AbortError') {
         setScreenError('Screen sharing was cancelled.');
+      } else if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+        setScreenError(
+          inIframe
+            ? 'Screen sharing was blocked or cancelled. If no picker popped up, open Smiley Buddy in a standalone browser tab to share your screen—or use Live Camera / Upload Screenshot!'
+            : 'Screen sharing permission was cancelled or blocked in your browser settings.',
+        );
+      } else if (name === 'NotFoundError') {
+        setScreenError('No shareable screen or window was found on this device.');
+      } else if (name === 'NotSupportedError') {
+        setScreenError('Your browser does not support screen sharing here. Try Live Camera or Upload Screenshot!');
       } else {
-        setScreenError('Could not share screen. Try Upload Screenshot or Live Camera!');
+        setScreenError(
+          `Could not share screen${msg ? ` (${msg})` : ''}. Try opening in a full browser tab, or use Live Camera / Upload Screenshot!`,
+        );
       }
     }
-  }, [analyzeImageBase64, capabilities.supportsDisplayMedia, showTransientNotice, stopMedia]);
+  }, [analyzeImageBase64, capabilities.supportsDisplayMedia, getLiveVideoEl, showTransientNotice, stopMedia]);
 
   const handleStartCamera = useCallback(async () => {
     unlockAudioForIOS();
@@ -1531,24 +1753,43 @@ export default function App() {
     setState((prev) => ({...prev, buddyColor: hex}));
   }, []);
 
-  const handleBuyOrEquipHat = useCallback(
-    (hatId: string) => {
-      const hat = HAT_CATALOG.find((h) => h.id === hatId);
-      if (!hat) return;
+  const handleSaveCustomAccessory = useCallback(
+    (acc: CustomAccessory, equipNow: boolean) => {
       setState((prev) => {
-        if (prev.ownedHats.includes(hatId)) {
-          return {...prev, equippedHat: hatId};
-        }
-        if (prev.coins < hat.price) return prev;
+        const list = prev.customAccessories || [];
+        const exists = list.some((x) => x.id === acc.id);
+        const nextList = exists
+          ? list.map((x) => (x.id === acc.id ? acc : x))
+          : [acc, ...list].slice(0, 20);
         if (prev.voiceSettings.sfxEnabled) playCartoonSfx('cheer');
-        showTransientNotice(`Unlocked ${hat.name}!`);
         return {
           ...prev,
-          coins: prev.coins - hat.price,
-          ownedHats: [...prev.ownedHats, hatId],
-          equippedHat: hatId,
+          customAccessories: nextList,
+          equippedCustomAccessoryId: equipNow ? acc.id : prev.equippedCustomAccessoryId,
+          equippedHat: equipNow ? 'none' : prev.equippedHat,
         };
       });
+    },
+    [],
+  );
+
+  const handleEquipCustomAccessory = useCallback((id: string | null) => {
+    setState((prev) => ({
+      ...prev,
+      equippedCustomAccessoryId: id,
+      equippedHat: id ? 'none' : prev.equippedHat,
+    }));
+  }, []);
+
+  const handleDeleteCustomAccessory = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        customAccessories: (prev.customAccessories || []).filter((x) => x.id !== id),
+        equippedCustomAccessoryId:
+          prev.equippedCustomAccessoryId === id ? null : prev.equippedCustomAccessoryId,
+      }));
+      showTransientNotice('Deleted custom accessory.');
     },
     [showTransientNotice],
   );
@@ -1652,6 +1893,13 @@ export default function App() {
     return `Hey! I'm ${state.buddyName || 'Smiley'}!`;
   }, [state.buddyName, state.messages]);
 
+  const equippedCustomAccessory = useMemo(
+    () =>
+      (state.customAccessories || []).find((a) => a.id === state.equippedCustomAccessoryId) ||
+      null,
+    [state.customAccessories, state.equippedCustomAccessoryId],
+  );
+
   const draw3DFrame = useCallback(
     (ctx: CanvasRenderingContext2D, width: number, height: number): boolean =>
       infiniteWorldRef.current?.drawPreviewFrame(ctx, width, height) ?? false,
@@ -1683,6 +1931,40 @@ export default function App() {
     if (pipError) showTransientNotice(pipError);
   }, [pipError, showTransientNotice]);
 
+  // Keep the user's live community Smiley synced whenever customization changes
+  const communitySyncProfile = community.syncProfile;
+  useEffect(() => {
+    if (!authToken || !community.joined) return;
+    const t = window.setTimeout(() => {
+      communitySyncProfile();
+    }, 1300);
+    return () => window.clearTimeout(t);
+  }, [
+    authToken,
+    community.joined,
+    communitySyncProfile,
+    state.buddyName,
+    state.buddyColor,
+    state.equippedCustomAccessoryId,
+    state.customAccessories,
+    state.playerAvatar,
+    state.voiceSettings.voicePresetId,
+  ]);
+
+  const handleTestVoice = useCallback(() => {
+    const preset = getVoicePreset(stateRef.current.voiceSettings.voicePresetId);
+    const uname = user?.username || 'friend';
+    speakReply(
+      (user?.age ?? 10) <= 6
+        ? `Hiii ${uname}! Yay, I'm using my ${preset.label} voice!`
+        : `Yo ${uname}! Testing my ${preset.label} voice — ${preset.tagline}!`,
+      'excited',
+      stateRef.current.voiceSettings.voiceStyleNote || preset.stylePrompt,
+      'boing',
+      true,
+    );
+  }, [speakReply, user]);
+
   if (isCheckingSession) {
     return (
       <div className="relative min-h-dvh flex items-center justify-center px-4">
@@ -1703,13 +1985,39 @@ export default function App() {
 
   // Show kid-friendly Sign In / Sign Up screen when not signed in
   if (!authToken || !user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <AuthScreen
+        onAuthenticated={handleAuthenticated}
+        initialUsername={readStorage(LAST_USERNAME_KEY) || ''}
+      />
+    );
+  }
+
+  // Show upgrade/sign-in gate when guest trial expires or guest taps Save Account
+  if (user.isGuest && showGuestUpgrade) {
+    const expired = (guestSecondsLeft ?? 0) === 0;
+    return (
+      <AuthScreen
+        onAuthenticated={(tok, prof, mem) => {
+          setShowGuestUpgrade(false);
+          handleAuthenticated(tok, prof, mem);
+        }}
+        upgradeToken={authToken}
+        upgradeReason={
+          expired
+            ? `Your 10-minute guest trial is up! Create a free account or sign in to keep ${state.buddyName || 'Smiley'} and keep playing.`
+            : `Save your free account now so you never lose ${state.buddyName || 'Smiley'}, your custom accessories, or coins!`
+        }
+        onCancelUpgrade={expired ? undefined : () => setShowGuestUpgrade(false)}
+      />
+    );
   }
 
   const navItems: Array<{id: AppTab; label: string; icon: typeof MessageCircle}> = [
     {id: 'hangout', label: 'Talk', icon: MessageCircle},
+    {id: 'community', label: 'House', icon: Home},
     {id: 'play', label: 'Play', icon: Gamepad2},
-    {id: 'shop', label: 'Shop', icon: ShoppingBag},
+    {id: 'shop', label: 'Constamize', icon: ShoppingBag},
     {id: 'screen', label: 'Show', icon: MonitorUp},
     {id: 'memory', label: 'Memory', icon: Brain},
     {id: 'device', label: 'Account', icon: User},
@@ -1717,6 +2025,7 @@ export default function App() {
 
   const displayName = state.buddyName || 'Smiley';
   const isPlayTab = tab === 'play';
+  const isCommunityTab = tab === 'community';
   const showChrome = !(isPlayTab && playFullscreen);
   const canUseMic =
     capabilities.supportsSpeechRecognition ||
@@ -1729,22 +2038,23 @@ export default function App() {
   const handleSubmitDock = (e: React.FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
-    if (!text || isThinking) return;
+    if (!text) return;
     setDraft('');
     handleSendText(text, 'chat');
   };
 
   return (
     <div className="relative min-h-dvh flex flex-col text-[#0D2532] overflow-x-clip">
-      {/* Full-screen Infinite 3D Space (unmounted only during Playroom forest game to save GPU on iPad) */}
-      {isPlayTab ? (
+      {/* Full-screen Infinite 3D Space (unmounted during Playroom & Community House to save GPU) */}
+      {isPlayTab || isCommunityTab ? (
         <SmileyBackdrop themeId={state.equippedTheme} />
       ) : (
         <InfiniteSmileyWorld
           ref={infiniteWorldRef}
           buddyName={displayName}
           buddyColor={state.buddyColor}
-          equippedHat={state.equippedHat}
+          equippedHat={equippedCustomAccessory ? 'none' : state.equippedHat}
+          customAccessory={equippedCustomAccessory}
           themeId={state.equippedTheme}
           expression={state.currentExpression}
           isSpeaking={isSpeaking}
@@ -1825,10 +2135,23 @@ export default function App() {
             </a>
 
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              {user.isGuest && guestSecondsLeft !== null && (
+                <button
+                  type="button"
+                  onClick={() => setShowGuestUpgrade(true)}
+                  title="Save your account to keep Smiley forever!"
+                  className="inline-flex items-center gap-1 min-h-[36px] px-2.5 rounded-xl bg-[#FFF1F2] border border-[#FECDD3] text-[11px] font-extrabold text-[#BE123C] hover:bg-[#FFE4E6] whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                >
+                  <span>
+                    Guest {Math.floor(guestSecondsLeft / 60)}:
+                    {String(guestSecondsLeft % 60).padStart(2, '0')} · Save
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setTab('shop')}
-                title="Open Shop & Daily Rewards"
+                title="Open Constamize & Daily Rewards"
                 className="inline-flex items-center gap-1 min-h-[36px] px-2.5 sm:px-3 rounded-xl bg-[#FFF8DB] border border-[#F2CE54] text-xs font-extrabold text-[#7D5700] hover:bg-[#FFEFB0] whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Coins className="w-3.5 h-3.5 text-[#D99B00]" />
@@ -1874,9 +2197,9 @@ export default function App() {
       {/* Main Content */}
       <main
         className={
-          isPlayTab
+          isPlayTab || isCommunityTab
             ? `relative z-10 flex-1 max-w-7xl w-full mx-auto ${
-                playFullscreen ? '' : 'px-3 sm:px-6 pt-4 pb-24'
+                isPlayTab && playFullscreen ? '' : 'px-3 sm:px-6 pt-3 sm:pt-4 pb-20 sm:pb-24'
               } flex flex-col`
             : 'relative z-10 flex-1 w-full pointer-events-none flex flex-col justify-end pb-20'
         }
@@ -1887,7 +2210,58 @@ export default function App() {
           </div>
         )}
 
-        {isPlayTab ? (
+        {community.pendingCoopInvite && showChrome && (
+          <div className="pointer-events-auto fixed top-16 right-4 z-50 w-[min(92vw,340px)] rounded-2xl bg-white border border-[#9CE0C2] shadow-xl p-3.5 flex flex-col gap-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="text-xs font-bold text-[#0D2532]">
+                <span className="text-[#0D6B48] font-extrabold">
+                  {community.pendingCoopInvite.fromUsername}
+                </span>{' '}
+                &amp; {community.pendingCoopInvite.fromBuddyName} invited you to Co-op Play!
+              </div>
+              <button
+                type="button"
+                onClick={() => community.respondCoopInvite(community.pendingCoopInvite!, false)}
+                aria-label="Dismiss invite"
+                className="p-1 rounded-lg text-[#5C7A89] hover:bg-[#EEF4F8] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const inv = community.pendingCoopInvite!;
+                  community.respondCoopInvite(inv, true);
+                  setTab('play');
+                }}
+                className="flex-1 py-2 rounded-xl bg-[#118C5F] hover:bg-[#0D6B48] text-white text-xs font-extrabold cursor-pointer"
+              >
+                Join Co-op!
+              </button>
+              <button
+                type="button"
+                onClick={() => community.respondCoopInvite(community.pendingCoopInvite!, false)}
+                className="px-3 py-2 rounded-xl bg-[#EEF4F8] hover:bg-[#DFE9F0] text-[#355A6B] text-xs font-bold cursor-pointer"
+              >
+                Later
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isCommunityTab ? (
+          <div className="flex-1 w-full">
+            <CommunityRoomPanel
+              user={user}
+              buddyName={displayName}
+              buddyColor={state.buddyColor}
+              community={community}
+              onOpenCoopPlay={() => setTab('play')}
+            />
+          </div>
+        ) : isPlayTab ? (
           <div className="flex-1 w-full">
             <PlayroomPanel
               buddyName={displayName}
@@ -1915,12 +2289,17 @@ export default function App() {
                 playroomHandleRef.current = h;
               }}
               onFullscreenChange={setPlayFullscreen}
+              coopPartnerName={community.activeCoopRoom?.partnerName || null}
+              coopPartnerPose={community.partnerCoopPose}
+              coopLastLine={community.lastCoopSpeech}
+              onLocalCoopPose={community.sendCoopPose}
+              onLeaveCoop={community.leaveCoop}
             />
           </div>
         ) : tab === 'hangout' ? (
           <div className="w-full max-w-2xl mx-auto px-3 sm:px-5 pb-3 flex flex-col gap-2">
             {/* Subtle caption so center infinite 3D world stays wide open for dragging & props */}
-            {(latestSmileyLine || activePropLabel) && !propsDrawerOpen && !chatDrawerOpen && (
+            {(latestSmileyLine || activePropLabel || isThinking) && !propsDrawerOpen && !chatDrawerOpen && (
               <div className="pointer-events-none flex flex-col items-center gap-1.5">
                 {activePropLabel && (
                   <div className="inline-flex items-center gap-1.5 rounded-xl bg-white/92 border border-[#B7DCEF] px-3 py-1 text-[11px] font-extrabold text-[#007B93] shadow-sm">
@@ -1929,8 +2308,8 @@ export default function App() {
                   </div>
                 )}
                 <div className="rounded-2xl bg-white/90 border border-[#DCE8F0] px-4 py-2 shadow-sm max-w-[92%] sm:max-w-lg text-center">
-                  <p className="text-xs sm:text-sm font-bold text-[#0D2532] line-clamp-2">
-                    {latestSmileyLine}
+                  <p className={`text-xs sm:text-sm font-bold line-clamp-2 ${isThinking ? 'text-[#007B93]' : 'text-[#0D2532]'}`}>
+                    {isThinking ? `${displayName} is thinking...` : latestSmileyLine}
                   </p>
                 </div>
               </div>
@@ -2016,6 +2395,8 @@ export default function App() {
                   <ChatFeed
                     messages={state.messages}
                     isThinking={isThinking}
+                    buddyName={displayName}
+                    username={user.username}
                     onReplay={(msg) =>
                       speakReply(msg.text, msg.expression || 'happy', msg.speechStyle, msg.sfx, true)
                     }
@@ -2073,13 +2454,12 @@ export default function App() {
                     type="text"
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
-                    disabled={isThinking}
                     placeholder={`Say anything to ${displayName}...`}
-                    className="flex-1 min-w-0 h-11 rounded-2xl bg-[#F4F9FC] border border-[#DCE8F0] px-3.5 text-sm text-[#0D2532] placeholder:text-[#6B8796] focus:outline-none focus:border-[#0092AD] disabled:opacity-60"
+                    className="flex-1 min-w-0 h-11 rounded-2xl bg-[#F4F9FC] border border-[#DCE8F0] px-3.5 text-sm text-[#0D2532] placeholder:text-[#6B8796] focus:outline-none focus:border-[#0092AD]"
                   />
                   <button
                     type="submit"
-                    disabled={isThinking || !draft.trim()}
+                    disabled={!draft.trim()}
                     aria-label="Send message"
                     className="shrink-0 w-11 h-11 rounded-2xl flex items-center justify-center bg-[#0D2532] hover:bg-[#193B4E] disabled:opacity-35 text-white cursor-pointer active:scale-95"
                   >
@@ -2134,7 +2514,11 @@ export default function App() {
                   state={state}
                   onSaveBuddyName={handleSaveBuddyName}
                   onSelectColor={handleSelectColor}
-                  onBuyOrEquipHat={handleBuyOrEquipHat}
+                  onUpdateVoice={handleUpdateVoice}
+                  onTestVoice={handleTestVoice}
+                  onSaveCustomAccessory={handleSaveCustomAccessory}
+                  onEquipCustomAccessory={handleEquipCustomAccessory}
+                  onDeleteCustomAccessory={handleDeleteCustomAccessory}
                   onBuyOrEquipTheme={handleBuyOrEquipTheme}
                   onClaimDailyStreak={handleClaimDailyStreak}
                   onUnlockJoke={handleUnlockJoke}
@@ -2194,19 +2578,7 @@ export default function App() {
                   onUpdateVoice={handleUpdateVoice}
                   onUpdateBirthYear={handleUpdateBirthYear}
                   onSignOut={handleSignOut}
-                  onTestVoice={() =>
-                    speakReply(
-                      user.age <= 6
-                        ? `Hiii ${user.username}! Yay, my silly ${state.voiceSettings.voiceMode} voice works!`
-                        : `Yo ${user.username}! Chief of Vibes reporting in—wanna hang out or start some goofy chaos?`,
-                      'excited',
-                      user.age <= 6
-                        ? 'Super sweet gentle happy buddy voice'
-                        : 'Fresh bright cheeky upbeat Smiley buddy voice',
-                      'boing',
-                      true,
-                    )
-                  }
+                  onTestVoice={handleTestVoice}
                 />
               )}
             </div>
@@ -2220,7 +2592,7 @@ export default function App() {
           aria-label="Primary navigation"
           className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 border-t border-[#DCE8F0] pb-safe shadow-[0_-2px_12px_rgba(13,37,50,0.06)]"
         >
-          <div className="max-w-2xl mx-auto grid grid-cols-6 h-16 px-1">
+          <div className="max-w-3xl mx-auto grid grid-cols-7 h-16 px-1">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = tab === item.id;

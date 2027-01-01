@@ -10,23 +10,27 @@ import {
   Sparkles,
   Trophy,
 } from 'lucide-react';
-import type {CompanionState} from '../types';
+import type {CompanionState, CustomAccessory, VoiceSettings} from '../types';
 import {
   BUDDY_COLORS,
-  HAT_CATALOG,
   ROOM_THEMES,
   SECRET_JOKES,
   getDailyObsession,
   getTodayDateKey,
   sanitizeBuddyName,
 } from '../lib/catalog';
-import {HatIconSvg} from './HatIconSvg';
+import {AccessoryStudio3D} from './AccessoryStudio3D';
+import {VoiceStudioCard} from './VoiceStudioCard';
 
 interface ShopPanelProps {
   state: CompanionState;
   onSaveBuddyName: (name: string) => void;
   onSelectColor: (hex: string) => void;
-  onBuyOrEquipHat: (hatId: string) => void;
+  onUpdateVoice: (patch: Partial<VoiceSettings>) => void;
+  onTestVoice: () => void;
+  onSaveCustomAccessory: (acc: CustomAccessory, equipNow: boolean) => void;
+  onEquipCustomAccessory: (id: string | null) => void;
+  onDeleteCustomAccessory: (id: string) => void;
   onBuyOrEquipTheme: (themeId: string) => void;
   onClaimDailyStreak: () => void;
   onUnlockJoke: () => void;
@@ -38,7 +42,11 @@ export function ShopPanel({
   state,
   onSaveBuddyName,
   onSelectColor,
-  onBuyOrEquipHat,
+  onUpdateVoice,
+  onTestVoice,
+  onSaveCustomAccessory,
+  onEquipCustomAccessory,
+  onDeleteCustomAccessory,
   onBuyOrEquipTheme,
   onClaimDailyStreak,
   onUnlockJoke,
@@ -67,6 +75,13 @@ export function ShopPanel({
 
   return (
     <div className="space-y-6">
+      <div>
+        <h2 className="font-display text-2xl font-extrabold text-[#0D2532]">Constamize</h2>
+        <p className="text-xs text-[#5C7A89] mt-0.5">
+          Design 3D accessories, pick goofy smooth voices, colors, and skies!
+        </p>
+      </div>
+
       {/* Top Economy & Streak Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
         <div className="rounded-2xl bg-[#FFF8DB] border border-[#F2CE54] px-3.5 py-2.5 flex items-center gap-2">
@@ -210,74 +225,26 @@ export function ShopPanel({
         </div>
       </section>
 
-      {/* Silly Hats Shop */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h3 className="font-display text-lg font-extrabold text-[#0D2532]">
-            Silly Hats Shop
-          </h3>
-          <span className="text-xs font-semibold text-[#5C7A89]">
-            Worn on stage &amp; in 3D Playroom!
-          </span>
-        </div>
+      {/* 3D Accessory Design Studio (replaces preset hats!) */}
+      <section className="rounded-3xl bg-white border-2 border-[#BCE3FA] p-4 sm:p-5">
+        <AccessoryStudio3D
+          buddyName={state.buddyName || 'Smiley'}
+          buddyColor={state.buddyColor}
+          customAccessories={state.customAccessories || []}
+          equippedCustomAccessoryId={state.equippedCustomAccessoryId || null}
+          onSaveAccessory={onSaveCustomAccessory}
+          onEquipAccessory={onEquipCustomAccessory}
+          onDeleteAccessory={onDeleteCustomAccessory}
+        />
+      </section>
 
-        <div className="grid grid-cols-2 gap-3">
-          {HAT_CATALOG.map((hat) => {
-            const owned = state.ownedHats.includes(hat.id);
-            const equipped = state.equippedHat === hat.id;
-            const canAfford = state.coins >= hat.price;
-            return (
-              <div
-                key={hat.id}
-                className={`rounded-2xl border-2 p-3.5 flex flex-col justify-between gap-3 transition-colors ${
-                  equipped
-                    ? 'bg-[#E6F8F0] border-[#118C5F]'
-                    : 'bg-[#F9FCFE] border-[#DCE8F0]'
-                }`}
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="w-12 h-12 rounded-xl bg-white border border-[#DCE8F0] flex items-center justify-center shrink-0">
-                      <HatIconSvg hatId={hat.id} className="w-10 h-10" />
-                    </div>
-                    {!owned && (
-                      <span className="inline-flex items-center gap-1 text-xs font-extrabold text-[#8A6200] bg-[#FFF4CC] px-2 py-0.5 rounded-lg">
-                        <Coins className="w-3 h-3" />
-                        {hat.price}
-                      </span>
-                    )}
-                    {equipped && (
-                      <span className="text-[11px] font-extrabold text-[#0D6B48]">Wearing</span>
-                    )}
-                  </div>
-                  <div className="mt-1.5 font-display text-sm font-extrabold text-[#0D2532]">
-                    {hat.name}
-                  </div>
-                  <p className="mt-0.5 text-[11px] leading-snug text-[#5C7A89]">
-                    {hat.tagline}
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={!owned && !canAfford}
-                  onClick={() => onBuyOrEquipHat(hat.id)}
-                  className={`min-h-[38px] w-full rounded-xl text-xs font-bold transition-colors ${
-                    equipped
-                      ? 'bg-[#118C5F] text-white cursor-default'
-                      : owned
-                        ? 'bg-[#0092AD] hover:bg-[#00778E] text-white cursor-pointer'
-                        : canAfford
-                          ? 'bg-[#F59E0B] hover:bg-[#D97706] text-white cursor-pointer'
-                          : 'bg-[#E5EDF2] text-[#7B93A0] cursor-not-allowed'
-                  }`}
-                >
-                  {equipped ? 'Equipped' : owned ? 'Wear Hat' : `Buy (${hat.price})`}
-                </button>
-              </div>
-            );
-          })}
-        </div>
+      {/* Goofy Smooth Voice Studio */}
+      <section className="rounded-3xl bg-white border border-[#DCE8F0] p-4 sm:p-5">
+        <VoiceStudioCard
+          voiceSettings={state.voiceSettings}
+          onUpdateVoice={onUpdateVoice}
+          onTestVoice={onTestVoice}
+        />
       </section>
 
       {/* Infinite 3D Backgrounds Shop */}

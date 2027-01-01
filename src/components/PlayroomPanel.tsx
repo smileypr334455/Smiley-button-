@@ -31,8 +31,10 @@ import {
   VolumeX,
   X,
   Crosshair,
+  Users,
 } from 'lucide-react';
-import type {Expression, SfxType} from '../types';
+import type {CoopPose, Expression, SfxType} from '../types';
+import type {CoopSpeechEvent} from '../hooks/useCommunitySocket';
 import {
   CRAFT_RECIPES,
   PlayroomEngine,
@@ -72,6 +74,20 @@ interface PlayroomPanelProps {
   onCoins?: (amount: number, reason: string) => void;
   onHandleReady?: (handle: PlayroomHandle | null) => void;
   onFullscreenChange?: (fullscreen: boolean) => void;
+  coopPartnerName?: string | null;
+  coopPartnerPose?: CoopPose | null;
+  coopLastLine?: CoopSpeechEvent | null;
+  onLocalCoopPose?: (pose: {
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    bx: number;
+    by: number;
+    bz: number;
+    byaw: number;
+  }) => void;
+  onLeaveCoop?: () => void;
 }
 
 const EMPTY_INV: SurvivalInventory = {
@@ -163,6 +179,11 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
       onCoins,
       onHandleReady,
       onFullscreenChange,
+      coopPartnerName,
+      coopPartnerPose,
+      coopLastLine,
+      onLocalCoopPose,
+      onLeaveCoop,
     },
     ref,
   ) {
@@ -171,6 +192,8 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
     const onReactionRef = useRef(onReaction);
     const onCoinsRef = useRef(onCoins);
     const onHandleReadyRef = useRef(onHandleReady);
+    const onLocalCoopPoseRef = useRef(onLocalCoopPose);
+    onLocalCoopPoseRef.current = onLocalCoopPose;
     const stickRef = useRef<{pointerId: number; startX: number; startY: number} | null>(null);
     const [stickKnob, setStickKnob] = useState({x: 0, y: 0});
     const [snap, setSnap] = useState<PlayroomSnapshot>({...INITIAL_SNAP, playerAvatar});
@@ -274,6 +297,23 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
       });
     }, [buddyName, buddyColor, equippedHat, sfxEnabled, playerAvatar]);
 
+    useEffect(() => {
+      engineRef.current?.setCoopFriend(coopPartnerPose || null);
+    }, [coopPartnerPose]);
+
+    useEffect(() => {
+      if (!coopPartnerName) {
+        engineRef.current?.setLocalPoseListener(null);
+        return;
+      }
+      engineRef.current?.setLocalPoseListener((pose) => {
+        onLocalCoopPoseRef.current?.(pose);
+      });
+      return () => {
+        engineRef.current?.setLocalPoseListener(null);
+      };
+    }, [coopPartnerName]);
+
     const handleStickDown = (e: React.PointerEvent<HTMLDivElement>) => {
       e.stopPropagation();
       if (stickRef.current !== null) return;
@@ -346,6 +386,22 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
               {snap.isNight ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5 text-[#E59200]" />}
               Day {snap.dayNumber}
             </span>
+            {coopPartnerName && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-xl text-[11px] font-extrabold bg-[#E6F8F0] border border-[#9CE0C2] text-[#0D6B48]">
+                <Users className="w-3 h-3" />
+                <span>Co-op: {coopPartnerName}</span>
+                {onLeaveCoop && (
+                  <button
+                    type="button"
+                    onClick={onLeaveCoop}
+                    title="Leave Co-op"
+                    className="ml-0.5 rounded-md px-1 hover:bg-[#C6F0DC] text-[#094D34] cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </span>
+            )}
 
             {/* Player HP & Hunger */}
             <div className="flex items-center gap-1.5 bg-[#FFF1F1] px-2 py-1 rounded-xl border border-[#F8D4D4]">
@@ -419,7 +475,7 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
               <button
                 type="button"
                 onClick={onOpenShop}
-                title={coins !== undefined ? `Shop (${coins} coins)` : 'Shop'}
+                title={coins !== undefined ? `Constamize (${coins} coins)` : 'Constamize'}
                 className="hidden sm:inline-flex items-center gap-1 px-2 py-1.5 rounded-xl bg-[#FFF6DF] text-[#8A5A00] text-xs font-bold cursor-pointer"
               >
                 <ShoppingBag className="w-3.5 h-3.5" />
@@ -464,14 +520,25 @@ export const PlayroomPanel = forwardRef<PlayroomHandle, PlayroomPanelProps>(
         </div>
 
         {/* In-game Smiley caption & quick chat bar (stays inside the game!) */}
-        {(latestLine || chatOpen) && (
+        {(latestLine || coopLastLine || chatOpen) && (
           <div className="px-3 py-1.5 bg-[#F4FAFE] border-b border-[#DCECF6] flex flex-wrap items-center justify-between gap-2 z-20">
-            {latestLine && (
-              <p className="text-xs font-bold text-[#0D2532] truncate max-w-full sm:max-w-[60%]">
-                <span className="text-[#00829B] mr-1">{buddyName}:</span>
-                {latestLine}
-              </p>
-            )}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 min-w-0 max-w-full sm:max-w-[62%]">
+              {latestLine && (
+                <p className="text-xs font-bold text-[#0D2532] truncate">
+                  <span className="text-[#00829B] mr-1">{buddyName}:</span>
+                  {latestLine}
+                </p>
+              )}
+              {coopLastLine && (
+                <p className="text-xs font-bold text-[#0D6B48] truncate">
+                  <span className="mr-1">
+                    {coopLastLine.fromBuddyName} / {coopLastLine.fromUsername}
+                    {coopLastLine.source === 'voice' ? ' (voice)' : ''}:
+                  </span>
+                  {coopLastLine.text}
+                </p>
+              )}
+            </div>
             {chatOpen && onTalk && (
               <form
                 onSubmit={(e) => {

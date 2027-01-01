@@ -2,8 +2,9 @@ import * as THREE from 'three';
 import {GLTFLoader, type GLTF} from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {RoomEnvironment} from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {clone as cloneSkeleton} from 'three/examples/jsm/utils/SkeletonUtils.js';
-import type {Expression, SfxType} from '../types';
+import type {CoopPose, Expression, SfxType} from '../types';
 import {buildSmileyCharacter, type HandGesture, type SmileyRig} from './smiley3d';
+import {makeNameTagSprite} from './cozyHouse3d';
 import {playCartoonSfx, playPopSfx, playSparkleSfx, playWhooshSfx} from './audio';
 
 export type PlayerAvatarKind = 'boy' | 'girl';
@@ -583,6 +584,23 @@ export class PlayroomEngine {
   private onSnapshot: (snap: PlayroomSnapshot) => void;
   private onReaction: (text: string, expression: Expression, sfx: SfxType) => void;
   private onCoins?: (amount: number, reason: string) => void;
+  private onLocalPose?: (pose: {
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    bx: number;
+    by: number;
+    bz: number;
+    byaw: number;
+  }) => void;
+  private coopPoseAccum = 0;
+  private coopPartnerPose: CoopPose | null = null;
+  private coopPlayerGroup: THREE.Group | null = null;
+  private coopPlayerTag: THREE.Sprite | null = null;
+  private coopBuddyRig: SmileyRig | null = null;
+  private coopBuddyTag: THREE.Sprite | null = null;
+  private coopPartnerKey = '';
 
   // Camera & First-Person Hands
   private cameraMode: CameraMode = 'first';
@@ -2739,6 +2757,42 @@ export class PlayroomEngine {
     this.buddy.updateFace({expression: bExpr, elapsed: this.elapsed, speaking: false});
     this.buddy.updateHands({dt, elapsed: this.elapsed, gesture: bGest, speaking: false, bodyVelX: 0, bodyVelY: 0, bodyVelZ: 0});
 
+    // Real-time Co-op Partner Character + Partner's Custom Smiley!
+    this.coopPoseAccum += dt;
+    if (this.onLocalPose && this.coopPoseAccum >= 0.12) {
+      this.coopPoseAccum = 0;
+      this.onLocalPose({
+        x: Math.round(this.px * 100) / 100,
+        y: Math.round(this.py * 100) / 100,
+        z: Math.round(this.pz * 100) / 100,
+        yaw: Math.round(this.camYaw * 100) / 100,
+        bx: Math.round(this.bx * 100) / 100,
+        by: Math.round(this.by * 100) / 100,
+        bz: Math.round(this.bz * 100) / 100,
+        byaw: Math.round(this.byaw * 100) / 100,
+      });
+    }
+    if (this.coopPartnerPose && this.coopPlayerGroup && this.coopBuddyRig) {
+      const cp = this.coopPartnerPose;
+      this.coopPlayerGroup.position.lerp(new THREE.Vector3(cp.x, cp.y, cp.z), Math.min(1, dt * 10));
+      this.coopPlayerGroup.rotation.y = cp.yaw;
+      this.coopBuddyRig.root.position.lerp(
+        new THREE.Vector3(cp.bx, cp.by + Math.sin(this.elapsed * 3.2) * 0.14, cp.bz),
+        Math.min(1, dt * 10),
+      );
+      this.coopBuddyRig.root.rotation.y = cp.byaw;
+      this.coopBuddyRig.updateFace({expression: 'excited', elapsed: this.elapsed, speaking: false});
+      this.coopBuddyRig.updateHands({
+        dt,
+        elapsed: this.elapsed,
+        gesture: 'wave',
+        speaking: false,
+        bodyVelX: 0,
+        bodyVelY: 0,
+        bodyVelZ: 0,
+      });
+    }
+
     // Update Animals (zero player collisions! Tamed animals follow you right inside your base!)
     for (const a of this.animals) {
       a.mixer.update(dt);
@@ -2880,6 +2934,94 @@ export class PlayroomEngine {
     }
   }
 
+  public setLocalPoseListener(
+    cb:
+      | ((pose: {
+          x: number;
+          y: number;
+          z: number;
+          yaw: number;
+          bx: number;
+          by: number;
+          bz: number;
+          byaw: number;
+        }) => void)
+      | null,
+  ) {
+    this.onLocalPose = cb || undefined;
+  }
+
+  public setCoopFriend(pose: CoopPose | null) {
+    this.coopPartnerPose = pose;
+    if (!pose) {
+      if (this.coopPlayerGroup) {
+        this.scene.remove(this.coopPlayerGroup);
+        this.coopPlayerGroup = null;
+      }
+      if (this.coopBuddyRig) {
+        this.scene.remove(this.coopBuddyRig.root);
+        this.coopBuddyRig.dispose();
+        this.coopBuddyRig = null;
+      }
+      if (this.coopPlayerTag) {
+        this.coopPlayerTag.material.map?.dispose();
+        this.coopPlayerTag.material.dispose();
+        this.coopPlayerTag = null;
+      }
+      if (this.coopBuddyTag) {
+        this.coopBuddyTag.material.map?.dispose();
+        this.coopBuddyTag.material.dispose();
+        this.coopBuddyTag = null;
+      }
+      this.coopPartnerKey = '';
+      return;
+    }
+
+    const key = `${pose.userId}|${pose.buddyColor}|${pose.playerAvatar}|${pose.customAccessory?.id || ''}`;
+    if (key !== this.coopPartnerKey) {
+      this.setCoopFriend(null);
+      this.coopPartnerPose = pose;
+      this.coopPartnerKey = key;
+
+      // Build crisp visible friend character avatar (visible even in first-person!)
+      const pg = new THREE.Group();
+      const shirtColor = pose.playerAvatar === 'girl' ? 0xf25c92 : 0x2f8be6;
+      const body = new THREE.Mesh(
+        new THREE.CapsuleGeometry(0.32, 0.72, 6, 12),
+        new THREE.MeshStandardMaterial({color: shirtColor, roughness: 0.6}),
+      );
+      body.position.y = 0.85;
+      body.castShadow = true;
+      pg.add(body);
+      const head = new THREE.Mesh(
+        new THREE.SphereGeometry(0.28, 14, 12),
+        new THREE.MeshStandardMaterial({color: 0xffd7b5, roughness: 0.7}),
+      );
+      head.position.y = 1.65;
+      head.castShadow = true;
+      pg.add(head);
+      const tag = makeNameTagSprite(pose.username, false, true);
+      tag.position.set(0, 2.25, 0);
+      pg.add(tag);
+      this.coopPlayerTag = tag;
+      pg.position.set(pose.x, pose.y, pose.z);
+      this.scene.add(pg);
+      this.coopPlayerGroup = pg;
+
+      // Build friend's custom Smiley with their exact color & 3D accessory!
+      const brig = buildSmileyCharacter(pose.buddyColor, 'none');
+      brig.root.scale.setScalar(0.86);
+      if (pose.customAccessory) brig.setCustomAccessory(pose.customAccessory);
+      const btag = makeNameTagSprite(pose.buddyName, false, true);
+      btag.position.set(0, 2.0, 0);
+      brig.root.add(btag);
+      this.coopBuddyTag = btag;
+      brig.root.position.set(pose.bx, pose.by, pose.bz);
+      this.scene.add(brig.root);
+      this.coopBuddyRig = brig;
+    }
+  }
+
   public dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
@@ -2892,6 +3034,7 @@ export class PlayroomEngine {
     window.removeEventListener('pointerup', this.onPointerUpBound);
     window.removeEventListener('pointercancel', this.onPointerUpBound);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostBound);
+    this.setCoopFriend(null);
     this.buddy.dispose();
     this.woodTex.dispose();
     this.groundTex.dispose();

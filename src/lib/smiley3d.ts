@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import type {Expression} from '../types';
+import type {BodyMotion, CustomAccessory, Expression} from '../types';
+import {buildCustomAccessoryGroup, disposeCustomAccessoryGroup} from './customAccessory3d';
 
 export type HandGesture =
   | 'idle'
@@ -31,10 +32,12 @@ export interface SmileyRig {
   rightHandAttach: THREE.Group;
   weaponSocket: THREE.Group;
   hatMount: THREE.Group;
+  customAccessoryMount: THREE.Group;
   faceMount: THREE.Group;
   hitSphere: THREE.Mesh;
   setColor: (hex: string) => void;
   setHat: (hatId: string) => void;
+  setCustomAccessory: (acc: CustomAccessory | null) => void;
   setGesture: (gesture: HandGesture) => void;
   updateFace: (opts: {
     expression: Expression;
@@ -50,11 +53,24 @@ export interface SmileyRig {
     dt: number;
     elapsed: number;
     gesture: HandGesture;
+    motion?: BodyMotion;
+    motionProgress?: number;
     speaking: boolean;
+    audioLevel?: number;
+    lookX?: number;
+    lookY?: number;
     bodyVelX: number;
     bodyVelY: number;
     bodyVelZ: number;
-  }) => void;
+  }) => {
+    bodyOffsetX: number;
+    bodyOffsetY: number;
+    bodyOffsetZ: number;
+    bodyRotX: number;
+    bodyRotY: number;
+    bodyRotZ: number;
+    squashY: number;
+  };
   dispose: () => void;
 }
 
@@ -767,6 +783,11 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
   let hatMesh = buildCartoonHat(hatId);
   hatMount.add(hatMesh);
 
+  // User-designed custom 3D accessory mount (positioned relative to body center!)
+  const customAccessoryMount = new THREE.Group();
+  bodyPivot.add(customAccessoryMount);
+  let customAccMesh: THREE.Group | null = null;
+
   let activeGesture: HandGesture = 'idle';
 
   // Smooth spring velocities for independent floating hands
@@ -787,6 +808,18 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     hatMount.remove(hatMesh);
     hatMesh = buildCartoonHat(nextHat);
     hatMount.add(hatMesh);
+  };
+
+  const setCustomAccessory = (acc: CustomAccessory | null) => {
+    if (customAccMesh) {
+      customAccessoryMount.remove(customAccMesh);
+      disposeCustomAccessoryGroup(customAccMesh);
+      customAccMesh = null;
+    }
+    if (acc && Array.isArray(acc.strokes) && acc.strokes.length > 0) {
+      customAccMesh = buildCustomAccessoryGroup(acc, true);
+      customAccessoryMount.add(customAccMesh);
+    }
   };
 
   const setGesture = (g: HandGesture) => {
@@ -836,7 +869,12 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     dt,
     elapsed,
     gesture,
+    motion = '',
+    motionProgress = 0,
     speaking,
+    audioLevel = 0,
+    lookX = 0,
+    lookY = 0,
     bodyVelX,
     bodyVelY,
     bodyVelZ,
@@ -844,32 +882,262 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     dt: number;
     elapsed: number;
     gesture: HandGesture;
+    motion?: BodyMotion;
+    motionProgress?: number;
     speaking: boolean;
+    audioLevel?: number;
+    lookX?: number;
+    lookY?: number;
     bodyVelX: number;
     bodyVelY: number;
     bodyVelZ: number;
   }) => {
     const g = gesture || activeGesture;
-    let ltx = -1.3 + Math.sin(elapsed * 1.9) * 0.08;
-    let lty = -0.18 + Math.sin(elapsed * 2.4 + 0.6) * 0.12;
-    let ltz = 0.3 + Math.cos(elapsed * 1.6) * 0.08;
+    const mp = THREE.MathUtils.clamp(motionProgress, 0, 1);
+    // Smooth bell envelope so AI-directed body/hand poses blend in & out organically!
+    const env = motion ? Math.sin(mp * Math.PI) : 0;
 
-    let rtx = 1.3 + Math.sin(elapsed * 1.9 + 1.1) * 0.08;
-    let rty = -0.18 + Math.sin(elapsed * 2.4 + 2.0) * 0.12;
-    let rtz = 0.3 + Math.sin(elapsed * 1.6) * 0.08;
+    // Subtle organic idle motion (zero robotic repetition)
+    const breathe = Math.sin(elapsed * 2.1);
+    let ltx = -1.28 + Math.sin(elapsed * 1.45) * 0.14 + Math.cos(elapsed * 0.72) * 0.08 + lookX * 0.18;
+    let lty = -0.18 + Math.sin(elapsed * 1.85 + 0.6) * 0.18 + lookY * 0.16;
+    let ltz = 0.34 + Math.cos(elapsed * 1.25) * 0.12;
 
-    let lrx = 0;
-    let lrz = 0.25 + Math.sin(elapsed * 2.1) * 0.1;
-    let rrx = 0;
-    let rrz = -0.25 - Math.sin(elapsed * 2.1) * 0.1;
+    let rtx = 1.28 + Math.sin(elapsed * 1.52 + 1.4) * 0.14 + Math.cos(elapsed * 0.8) * 0.08 + lookX * 0.18;
+    let rty = -0.18 + Math.sin(elapsed * 1.75 + 2.1) * 0.18 + lookY * 0.16;
+    let rtz = 0.34 + Math.sin(elapsed * 1.15) * 0.12;
 
-    if (speaking && g === 'idle') {
-      lty += Math.abs(Math.sin(elapsed * 7.5)) * 0.18;
-      rty += Math.abs(Math.cos(elapsed * 6.8)) * 0.22;
-      ltz += 0.18;
-      rtz += 0.22;
-      lrz = 0.35 + Math.sin(elapsed * 8.5) * 0.28;
-      rrz = -0.35 - Math.cos(elapsed * 8.5) * 0.28;
+    let lrx = lookY * -0.15;
+    let lrz = 0.24 + Math.sin(elapsed * 1.7) * 0.16;
+    let rrx = lookY * -0.15;
+    let rrz = -0.24 - Math.cos(elapsed * 1.6) * 0.16;
+
+    // Dynamic freeform body targets driven by mood, speaking voice, and AI motion cues!
+    let bodyOffsetX = 0;
+    let bodyOffsetY = breathe * 0.05;
+    let bodyOffsetZ = 0;
+    let bodyRotX = 0;
+    let bodyRotY = 0;
+    let bodyRotZ = 0;
+    let squashY = 1 + breathe * 0.015;
+
+    if (speaking) {
+      const amp = Math.min(1, Math.max(0.25, audioLevel || Math.abs(Math.sin(elapsed * 9.5))));
+      lty += Math.abs(Math.sin(elapsed * 6.8)) * 0.22 * amp;
+      rty += Math.abs(Math.cos(elapsed * 6.2)) * 0.28 * amp;
+      ltx += Math.sin(elapsed * 4.3) * 0.16;
+      rtx += Math.cos(elapsed * 3.9) * 0.18;
+      ltz += 0.22 + amp * 0.14;
+      rtz += 0.26 + amp * 0.16;
+      lrz = 0.32 + Math.sin(elapsed * 7.2) * 0.34 * amp;
+      rrz = -0.32 - Math.cos(elapsed * 6.9) * 0.36 * amp;
+      bodyOffsetY += Math.abs(Math.sin(elapsed * 5.2)) * 0.08 * amp;
+      bodyRotZ += Math.sin(elapsed * 3.4) * 0.08 * amp;
+      bodyRotX += Math.cos(elapsed * 4.1) * 0.05 * amp;
+      squashY = 1 + Math.sin(elapsed * 10.4) * 0.045 * amp;
+    }
+
+    // Apply freeform AI-directed body & hand actions!
+    if (motion && env > 0.01) {
+      switch (motion) {
+        case 'wave_big':
+          rtx = 1.42 + Math.sin(elapsed * 12) * 0.32;
+          rty = 0.78 + Math.cos(elapsed * 12) * 0.12;
+          rtz = 0.55;
+          rrz = -0.25 + Math.sin(elapsed * 12) * 0.62;
+          ltx = -1.24;
+          lty = -0.25;
+          bodyRotZ -= 0.14 * env;
+          bodyOffsetY += Math.abs(Math.sin(elapsed * 6)) * 0.14 * env;
+          break;
+        case 'cheer_jump':
+          ltx = -1.32 + Math.sin(elapsed * 10) * 0.15;
+          rtx = 1.32 - Math.sin(elapsed * 10) * 0.15;
+          lty = 1.05 + Math.abs(Math.sin(elapsed * 10)) * 0.26;
+          rty = 1.05 + Math.abs(Math.cos(elapsed * 10)) * 0.26;
+          ltz = 0.35;
+          rtz = 0.35;
+          bodyOffsetY += Math.abs(Math.sin(mp * Math.PI * 2.5)) * 0.55;
+          squashY = 1 + Math.sin(mp * Math.PI * 5) * 0.12 * env;
+          break;
+        case 'think_chin':
+          rtx = 0.3 + Math.sin(elapsed * 4.8) * 0.08;
+          rty = -0.34 + Math.cos(elapsed * 4.8) * 0.05;
+          rtz = 1.05;
+          rrx = -0.6;
+          rrz = 0.42;
+          ltx = -0.82;
+          lty = -0.52;
+          ltz = 0.68;
+          bodyRotZ += 0.16 * env;
+          bodyRotX -= 0.08 * env;
+          break;
+        case 'lean_peek':
+          bodyOffsetZ += 0.72 * env;
+          bodyOffsetX += Math.sin(mp * Math.PI * 2) * 0.28 * env;
+          bodyRotX += 0.14 * env;
+          ltx = -0.95;
+          rtx = 0.95;
+          lty = -0.18;
+          rty = -0.18;
+          ltz = 0.95;
+          rtz = 0.95;
+          break;
+        case 'spin_flip':
+          bodyRotY += mp * Math.PI * 2;
+          bodyOffsetY += Math.sin(mp * Math.PI) * 0.45;
+          ltx = -1.5;
+          rtx = 1.5;
+          lty = 0.2;
+          rty = 0.2;
+          squashY = 1 + Math.sin(mp * Math.PI) * 0.1;
+          break;
+        case 'shrug':
+          ltx = -1.42;
+          rtx = 1.42;
+          lty = 0.38;
+          rty = 0.38;
+          lrz = 1.05;
+          rrz = -1.05;
+          bodyRotZ += Math.sin(elapsed * 3) * 0.09 * env;
+          bodyOffsetY += 0.12 * env;
+          break;
+        case 'roast_point':
+          rtx = 0.48 + Math.sin(elapsed * 8) * 0.08;
+          rty = 0.05 + Math.cos(elapsed * 6) * 0.06;
+          rtz = 1.32;
+          rrx = -0.45;
+          ltx = -1.02;
+          lty = -0.25;
+          ltz = 0.72;
+          lrz = -0.4;
+          bodyOffsetZ += 0.32 * env;
+          bodyRotY += -0.18 * env;
+          bodyRotZ -= 0.1 * env;
+          break;
+        case 'facepalm':
+          rtx = 0.18;
+          rty = 0.18;
+          rtz = 1.06;
+          rrx = 0.3;
+          rrz = 0.52;
+          ltx = -1.18;
+          lty = -0.4;
+          bodyRotX += 0.22 * env;
+          bodyRotZ += Math.sin(elapsed * 5) * 0.08 * env;
+          break;
+        case 'stretch_reach':
+          ltx = -1.05;
+          rtx = 1.05;
+          lty = 1.18;
+          rty = 1.18;
+          ltz = 0.22;
+          rtz = 0.22;
+          squashY = 1 + 0.14 * env;
+          bodyOffsetY += 0.22 * env;
+          break;
+        case 'silly_wiggle':
+          bodyRotZ += Math.sin(elapsed * 14) * 0.26 * env;
+          bodyOffsetX += Math.sin(elapsed * 7) * 0.32 * env;
+          ltx = -1.35 + Math.sin(elapsed * 13) * 0.32;
+          rtx = 1.35 + Math.cos(elapsed * 13) * 0.32;
+          lty = 0.3 + Math.cos(elapsed * 11) * 0.36;
+          rty = 0.3 + Math.sin(elapsed * 11) * 0.36;
+          break;
+        case 'sleep_curl':
+          ltx = -0.68;
+          rtx = 0.68;
+          lty = -0.48;
+          rty = -0.48;
+          ltz = 0.85;
+          rtz = 0.85;
+          bodyRotZ += 0.26 * env;
+          bodyOffsetY -= 0.22 * env;
+          squashY = 1 - 0.07 * env;
+          break;
+        case 'proud_pose':
+          ltx = -1.08;
+          rtx = 1.08;
+          lty = -0.22;
+          rty = -0.22;
+          ltz = 0.62;
+          rtz = 0.62;
+          lrz = -0.5;
+          rrz = 0.5;
+          bodyOffsetY += 0.18 * env;
+          bodyRotX -= 0.14 * env;
+          squashY = 1 + 0.06 * env;
+          break;
+        case 'startle_jump':
+          ltx = -1.45;
+          rtx = 1.45;
+          lty = 0.72 + Math.sin(elapsed * 24) * 0.08;
+          rty = 0.72 - Math.sin(elapsed * 24) * 0.08;
+          ltz = 0.65;
+          rtz = 0.65;
+          bodyOffsetY += Math.sin(mp * Math.PI) * 0.62;
+          bodyOffsetZ -= 0.25 * env;
+          squashY = 1 + Math.sin(mp * Math.PI) * 0.13;
+          break;
+        case 'curious_tilt':
+          bodyRotZ += 0.3 * env;
+          bodyOffsetX += 0.18 * env;
+          rtx = 1.05;
+          rty = 0.42;
+          rtz = 0.68;
+          ltx = -1.24;
+          lty = -0.3;
+          break;
+        case 'bounce_groove':
+          bodyOffsetY += Math.abs(Math.sin(elapsed * 7.5)) * 0.28 * env;
+          bodyRotZ += Math.sin(elapsed * 3.75) * 0.2 * env;
+          ltx = -1.22 + Math.sin(elapsed * 3.75) * 0.25;
+          rtx = 1.22 + Math.sin(elapsed * 3.75) * 0.25;
+          lty = 0.25 + Math.sin(elapsed * 7.5) * 0.32;
+          rty = 0.25 - Math.sin(elapsed * 7.5) * 0.32;
+          squashY = 1 - Math.abs(Math.cos(elapsed * 7.5)) * 0.06 * env;
+          break;
+        case 'salute':
+          rtx = 0.62;
+          rty = 0.56;
+          rtz = 0.88;
+          rrz = 0.85;
+          ltx = -1.06;
+          lty = -0.45;
+          ltz = 0.38;
+          bodyOffsetY += 0.1 * env;
+          bodyRotX -= 0.06 * env;
+          break;
+        case 'cross_arms':
+          ltx = 0.34;
+          rtx = -0.34;
+          lty = -0.28;
+          rty = -0.28;
+          ltz = 0.98;
+          rtz = 1.08;
+          lrz = -1.1;
+          rrz = 1.1;
+          bodyRotZ -= 0.08 * env;
+          break;
+        case 'peekaboo':
+          if (mp < 0.55) {
+            ltx = -0.42;
+            rtx = 0.42;
+            lty = 0.16;
+            rty = 0.16;
+            ltz = 1.06;
+            rtz = 1.06;
+          } else {
+            ltx = -1.48;
+            rtx = 1.48;
+            lty = 0.42;
+            rty = 0.42;
+            ltz = 0.72;
+            rtz = 0.72;
+            bodyOffsetZ += 0.48 * env;
+          }
+          break;
+      }
     }
 
     if (g === 'wave') {
@@ -892,21 +1160,21 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
       rtz = 1.02;
       lrz = -0.3;
       rrz = 0.3;
-    } else if (g === 'cheer') {
+    } else if (g === 'cheer' && !motion) {
       ltx = -1.25 + Math.sin(elapsed * 9) * 0.1;
       rtx = 1.25 - Math.sin(elapsed * 9) * 0.1;
       lty = 0.92 + Math.abs(Math.sin(elapsed * 9)) * 0.24;
       rty = 0.92 + Math.abs(Math.cos(elapsed * 9)) * 0.24;
       ltz = 0.32;
       rtz = 0.32;
-    } else if (g === 'shocked') {
+    } else if (g === 'shocked' && !motion) {
       ltx = -0.78;
       rtx = 0.78;
       lty = 0.14 + Math.sin(elapsed * 22) * 0.04;
       rty = 0.14 - Math.sin(elapsed * 22) * 0.04;
       ltz = 0.92;
       rtz = 0.92;
-    } else if (g === 'shrug') {
+    } else if (g === 'shrug' && !motion) {
       ltx = -1.35;
       rtx = 1.35;
       lty = 0.32;
@@ -921,7 +1189,6 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
       ltz = 0.48;
       rtz = 0.48;
     } else if (g === 'clipboard') {
-      // Left hand holds clipboard neatly out front; right hand scribbles!
       ltx = -0.62;
       lty = -0.14;
       ltz = 1.15;
@@ -958,7 +1225,6 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
       ltz = 1.05;
       rtz = 1.05;
     } else if (g === 'chinRub') {
-      // Thoughtful chin-rubbing gesture while sitting on his tiny chair listening to you!
       rtx = 0.28 + Math.sin(elapsed * 5.2) * 0.09;
       rty = -0.34 + Math.cos(elapsed * 5.2) * 0.06;
       rtz = 1.02;
@@ -984,7 +1250,7 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     const lagY = THREE.MathUtils.clamp(-bodyVelY * 0.085, -0.75, 0.75);
     const lagZ = THREE.MathUtils.clamp(-bodyVelZ * 0.06, -0.5, 0.5);
 
-    const stiff = 110;
+    const stiff = 115;
     const damp = 12;
     const stepDt = Math.min(0.05, Math.max(0.001, dt));
 
@@ -1004,10 +1270,24 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     leftHand.pivot.rotation.z = THREE.MathUtils.damp(leftHand.pivot.rotation.z, lrz, 10, stepDt);
     rightHand.pivot.rotation.x = THREE.MathUtils.damp(rightHand.pivot.rotation.x, rrx, 10, stepDt);
     rightHand.pivot.rotation.z = THREE.MathUtils.damp(rightHand.pivot.rotation.z, rrz, 10, stepDt);
+
+    return {
+      bodyOffsetX,
+      bodyOffsetY,
+      bodyOffsetZ,
+      bodyRotX,
+      bodyRotY,
+      bodyRotZ,
+      squashY,
+    };
   };
 
   const dispose = () => {
     faceTex.dispose();
+    if (customAccMesh) {
+      disposeCustomAccessoryGroup(customAccMesh);
+      customAccMesh = null;
+    }
     root.traverse((obj) => {
       if ((obj as THREE.Mesh).isMesh) {
         const mesh = obj as THREE.Mesh;
@@ -1033,10 +1313,12 @@ export function buildSmileyCharacter(initialColor: string, hatId: string): Smile
     rightHandAttach: rightHand.attach,
     weaponSocket,
     hatMount,
+    customAccessoryMount,
     faceMount,
     hitSphere,
     setColor,
     setHat,
+    setCustomAccessory,
     setGesture,
     updateFace,
     updateHands,

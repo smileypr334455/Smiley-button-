@@ -1,4 +1,5 @@
 import type {Expression, SfxType, VoiceSettings} from '../types';
+import {getVoicePreset} from './voiceCatalog';
 
 let sharedAudioCtx: AudioContext | null = null;
 let currentBufferSource: AudioBufferSourceNode | null = null;
@@ -10,6 +11,8 @@ let levelTimerId: number | null = null;
 let audioUnlocked = false;
 let activeSpeakSeq = 0;
 let mediaSessionInitialized = false;
+let pinnedFallbackVoiceURI: Partial<Record<'boy' | 'girl', string>> = {};
+let quotaNoticeShown = false;
 
 function ensureMediaSession(): void {
   if (mediaSessionInitialized || typeof navigator === 'undefined' || !('mediaSession' in navigator)) {
@@ -595,6 +598,8 @@ async function playViaWebAudio(
   seq: number,
   onSpeakingChange: (speaking: boolean) => void,
   onLevel: (level: number) => void,
+  voicePitch = 1.0,
+  voiceSpeed = 1.0,
 ): Promise<boolean> {
   const ctx = getAudioContext();
   if (!ctx) return false;
@@ -611,6 +616,13 @@ async function playViaWebAudio(
     return await new Promise<boolean>((resolve) => {
       const source = ctx.createBufferSource();
       source.buffer = buffer;
+      const safeRate = Math.max(0.8, Math.min(1.35, voiceSpeed));
+      const safePitch = Math.max(0.75, Math.min(1.35, voicePitch));
+      source.playbackRate.value = safeRate;
+      if (Math.abs(safePitch - 1) > 0.015) {
+        const cents = Math.round(1200 * Math.log2(safePitch));
+        source.detune.value = Math.max(-500, Math.min(500, cents));
+      }
       source.connect(ctx.destination);
       currentBufferSource = source;
 
@@ -703,17 +715,144 @@ export interface SpeakOptions {
   onFallbackNotice?: (msg: string) => void;
 }
 
+async function waitForVoices(): Promise<SpeechSynthesisVoice[]> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
+  const immediate = window.speechSynthesis.getVoices();
+  if (immediate.length > 0) return immediate;
+  return await new Promise<SpeechSynthesisVoice[]>((resolve) => {
+    const timer = window.setTimeout(() => {
+      resolve(window.speechSynthesis.getVoices());
+    }, 350);
+    const onChanged = () => {
+      clearTimeout(timer);
+      window.speechSynthesis.removeEventListener?.('voiceschanged', onChanged);
+      resolve(window.speechSynthesis.getVoices());
+    };
+    window.speechSynthesis.addEventListener?.('voiceschanged', onChanged);
+  });
+}
+
+function pickPinnedFallbackVoice(mode: 'boy' | 'girl', voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | null {
+  if (!voices.length) return null;
+
+  const savedUri = pinnedFallbackVoiceURI[mode];
+  if (savedUri) {
+    const found = voices.find((v) => v.voiceURI === savedUri);
+    if (found) return found;
+  }
+
+  const enVoices = voices.filter((v) => /^en/i.test(v.lang));
+  const pool = enVoices.length ? enVoices : voices;
+  const preferred =
+    mode === 'girl'
+      ? pool.find((v) =>
+          /samantha|aria|jenny|zira|victoria|karen|tessa|allison|ava|natural|female/i.test(v.name),
+        ) || pool[0]
+      : pool.find((v) =>
+          /daniel|alex|david|guy|fred|thomas|oliver|aaron|natural|male/i.test(v.name),
+        ) || pool[0];
+
+  if (preferred) pinnedFallbackVoiceURI[mode] = preferred.voiceURI;
+  return preferred || null;
+}
+
+async function playPinnedDeviceVoice(
+  text: string,
+  expression: Expression,
+  mode: 'boy' | 'girl',
+  seq: number,
+  onSpeakingChange: (speaking: boolean) => void,
+  onLevel: (level: number) => void,
+  voicePitch = 1.0,
+  voiceSpeed = 1.0,
+): Promise<boolean> {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    return false;
+  }
+  const voices = await waitForVoices();
+  if (seq !== activeSpeakSeq) return true;
+  return new Promise<boolean>((resolve) => {
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const voice = pickPinnedFallbackVoice(mode, voices);
+      if (voice) utter.voice = voice;
+      utter.lang = voice?.lang || 'en-US';
+      const basePitch = (mode === 'girl' ? 1.12 : 1.0) * Math.max(0.75, Math.min(1.35, voicePitch));
+      const exprPitch =
+        expression === 'excited'
+          ? 0.08
+          : expression === 'shocked'
+            ? 0.12
+            : expression === 'sad'
+              ? -0.08
+              : expression === 'mad'
+                ? -0.04
+                : 0;
+      utter.pitch = Math.max(0.7, Math.min(1.45, basePitch + exprPitch));
+      const exprRate = expression === 'excited' ? 1.06 : expression === 'sad' ? 0.94 : 1.0;
+      utter.rate = Math.max(0.78, Math.min(1.35, exprRate * Math.max(0.8, Math.min(1.35, voiceSpeed))));
+
+      utter.onstart = () => {
+        if (seq !== activeSpeakSeq) {
+          window.speechSynthesis.cancel();
+          resolve(true);
+          return;
+        }
+        onSpeakingChange(true);
+        startLevelPulse(seq, onLevel);
+      };
+      utter.onend = () => {
+        if (seq === activeSpeakSeq) {
+          clearLevelTimer();
+          onLevel(0);
+          onSpeakingChange(false);
+        }
+        resolve(true);
+      };
+      utter.onerror = () => {
+        if (seq === activeSpeakSeq) {
+          clearLevelTimer();
+          onLevel(0);
+          onSpeakingChange(false);
+        }
+        resolve(false);
+      };
+      window.speechSynthesis.speak(utter);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 async function playViaTtsStream(opts: {
   text: string;
   expression: Expression;
   speechStyle?: string;
   voiceMode: 'boy' | 'girl';
+  voicePresetId: string;
+  voiceStyleNote?: string;
+  voicePitch: number;
+  voiceSpeed: number;
   headers: Record<string, string>;
   seq: number;
   onSpeakingChange: (speaking: boolean) => void;
   onLevel: (level: number) => void;
 }): Promise<boolean> {
-  const {text, expression, speechStyle, voiceMode, headers, seq, onSpeakingChange, onLevel} = opts;
+  const {
+    text,
+    expression,
+    speechStyle,
+    voiceMode,
+    voicePresetId,
+    voiceStyleNote,
+    voicePitch,
+    voiceSpeed,
+    headers,
+    seq,
+    onSpeakingChange,
+    onLevel,
+  } = opts;
   const ctx = getAudioContext();
   if (!ctx) return false;
   if (ctx.state === 'suspended') {
@@ -723,7 +862,8 @@ async function playViaTtsStream(opts: {
 
   const controller = new AbortController();
   currentFetchAbort = controller;
-  const timeoutId = window.setTimeout(() => controller.abort(), 9000);
+  const timeoutId = window.setTimeout(() => controller.abort(), 6500);
+  let started = false;
 
   try {
     const res = await fetch('/api/tts/stream', {
@@ -735,6 +875,8 @@ async function playViaTtsStream(opts: {
         style: speechStyle,
         expression,
         voiceMode,
+        voicePresetId,
+        voiceStyleNote,
       }),
       signal: controller.signal,
     });
@@ -749,7 +891,7 @@ async function playViaTtsStream(opts: {
       if (buf.byteLength < 64) return false;
       ensureMediaSession();
       setMediaPlaybackState('playing');
-      return await playViaWebAudio(new Uint8Array(buf), seq, onSpeakingChange, onLevel);
+      return await playViaWebAudio(new Uint8Array(buf), seq, onSpeakingChange, onLevel, voicePitch, voiceSpeed);
     }
 
     if (!res.body) return false;
@@ -757,7 +899,9 @@ async function playViaTtsStream(opts: {
     const reader = res.body.getReader();
     let carry = new Uint8Array(0);
     let nextPlayAt = ctx.currentTime + 0.04;
-    let started = false;
+    const safeRate = Math.max(0.8, Math.min(1.35, voiceSpeed));
+    const safePitch = Math.max(0.75, Math.min(1.35, voicePitch));
+    const pitchCents = Math.abs(safePitch - 1) > 0.015 ? Math.max(-500, Math.min(500, Math.round(1200 * Math.log2(safePitch)))) : 0;
 
     while (true) {
       const {done, value} = await reader.read();
@@ -789,10 +933,14 @@ async function playViaTtsStream(opts: {
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
+      src.playbackRate.value = safeRate;
+      if (pitchCents !== 0) {
+        src.detune.value = pitchCents;
+      }
       src.connect(ctx.destination);
       const startAt = Math.max(ctx.currentTime + 0.01, nextPlayAt);
       src.start(startAt);
-      nextPlayAt = startAt + audioBuf.duration;
+      nextPlayAt = startAt + audioBuf.duration / (safeRate * Math.pow(2, pitchCents / 1200));
       streamSources.push(src);
 
       src.onended = () => {
@@ -823,6 +971,15 @@ async function playViaTtsStream(opts: {
     }
     return true;
   } catch {
+    if (started) {
+      if (seq === activeSpeakSeq) {
+        clearLevelTimer();
+        onLevel(0);
+        onSpeakingChange(false);
+        setMediaPlaybackState('none');
+      }
+      return true;
+    }
     return false;
   } finally {
     clearTimeout(timeoutId);
@@ -864,7 +1021,18 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     return;
   }
 
-  const lockedVoiceMode: 'boy' | 'girl' = settings.voiceMode === 'girl' ? 'girl' : 'boy';
+  const preset = getVoicePreset(settings.voicePresetId, settings.voiceMode);
+  const lockedVoiceMode: 'boy' | 'girl' = preset.baseMode;
+  const voicePitch =
+    typeof settings.voicePitch === 'number' && Number.isFinite(settings.voicePitch)
+      ? Math.max(0.75, Math.min(1.35, settings.voicePitch))
+      : preset.defaultPitch;
+  const voiceSpeed =
+    typeof settings.voiceSpeed === 'number' && Number.isFinite(settings.voiceSpeed)
+      ? Math.max(0.8, Math.min(1.35, settings.voiceSpeed))
+      : preset.defaultSpeed;
+  const voiceStyleNote =
+    typeof settings.voiceStyleNote === 'string' ? settings.voiceStyleNote.trim().slice(0, 80) : '';
 
   try {
     const headers: Record<string, string> = {
@@ -880,6 +1048,10 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
         expression,
         speechStyle,
         voiceMode: lockedVoiceMode,
+        voicePresetId: preset.id,
+        voiceStyleNote,
+        voicePitch,
+        voiceSpeed,
         headers,
         seq,
         onSpeakingChange,
@@ -891,12 +1063,14 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     let data: {audioBase64?: string; mimeType?: string; provider?: string; voice?: string} | null =
       null;
 
-    // Fallback: unary /api/tts with the EXACT SAME locked voice profile (faster timeouts!)
+    // Fallback: unary /api/tts with the EXACT SAME locked voice preset
+    let quotaHit = false;
+    let retryHours = '';
     for (let attempt = 0; attempt < 2; attempt++) {
       if (seq !== activeSpeakSeq) return;
       const controller = new AbortController();
       currentFetchAbort = controller;
-      const timeoutId = window.setTimeout(() => controller.abort(), 9500);
+      const timeoutId = window.setTimeout(() => controller.abort(), 8000);
       try {
         const res = await fetch('/api/tts', {
           method: 'POST',
@@ -907,10 +1081,21 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
             style: speechStyle,
             expression,
             voiceMode: lockedVoiceMode,
+            voicePresetId: preset.id,
+            voiceStyleNote,
           }),
           signal: controller.signal,
         });
         if (seq !== activeSpeakSeq) return;
+        if (res.status === 429) {
+          quotaHit = true;
+          const errJson = (await res.json().catch(() => ({}))) as {retryAfterSec?: number};
+          if (errJson.retryAfterSec && errJson.retryAfterSec >= 60) {
+            const hrs = Math.max(1, Math.round(errJson.retryAfterSec / 3600));
+            retryHours = errJson.retryAfterSec >= 3600 ? ` (~${hrs}h)` : ` (~${Math.ceil(errJson.retryAfterSec / 60)}m)`;
+          }
+          break;
+        }
         if (!res.ok) {
           throw new Error(`TTS HTTP ${res.status}`);
         }
@@ -925,9 +1110,9 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
         }
         data = json;
         break;
-      } catch (err) {
+      } catch {
         if (seq !== activeSpeakSeq) return;
-        if (attempt === 1) throw err;
+        if (attempt === 1) break;
         await new Promise((r) => window.setTimeout(r, 200));
       } finally {
         clearTimeout(timeoutId);
@@ -937,7 +1122,27 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
       }
     }
 
-    if (!data?.audioBase64 || seq !== activeSpeakSeq) return;
+    if (quotaHit || !data?.audioBase64) {
+      if (seq !== activeSpeakSeq) return;
+      if (quotaHit && !quotaNoticeShown) {
+        quotaNoticeShown = true;
+        onFallbackNotice?.(
+          `Free Gemini voice hit its daily limit${retryHours} — using your pinned backup ${preset.label} voice until reset.`,
+        );
+      }
+      const spokeBackup = await playPinnedDeviceVoice(
+        text,
+        expression,
+        lockedVoiceMode,
+        seq,
+        onSpeakingChange,
+        onLevel,
+        voicePitch,
+        voiceSpeed,
+      );
+      if (spokeBackup || seq !== activeSpeakSeq) return;
+      throw new Error('No voice available');
+    }
 
     const bytes = base64ToBytes(data.audioBase64);
     const mimeType = data.mimeType || 'audio/mpeg';
@@ -954,7 +1159,7 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     }
 
     setMediaPlaybackState('playing');
-    const playedWebAudio = await playViaWebAudio(bytes, seq, onSpeakingChange, onLevel);
+    const playedWebAudio = await playViaWebAudio(bytes, seq, onSpeakingChange, onLevel, voicePitch, voiceSpeed);
     if (playedWebAudio || seq !== activeSpeakSeq) {
       if (seq === activeSpeakSeq) setMediaPlaybackState('none');
       return;
@@ -974,7 +1179,7 @@ export async function speakAsBloop(opts: SpeakOptions): Promise<void> {
     setMediaPlaybackState('none');
     onSpeakingChange(false);
     onFallbackNotice?.(
-      `Voice paused for a moment — tap Replay to play again (${lockedVoiceMode === 'girl' ? 'Girl' : 'Boy'} voice stayed locked).`,
+      `Voice paused for a moment — tap Replay to play again (${preset.label} voice stayed locked).`,
     );
   }
 }

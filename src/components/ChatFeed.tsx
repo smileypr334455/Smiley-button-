@@ -6,9 +6,17 @@ interface ChatFeedProps {
   messages: ChatMessage[];
   isThinking: boolean;
   onReplay: (msg: ChatMessage) => void;
+  buddyName?: string;
+  username?: string;
 }
 
-export function ChatFeed({messages, isThinking, onReplay}: ChatFeedProps) {
+export function ChatFeed({
+  messages,
+  isThinking,
+  onReplay,
+  buddyName = 'Smiley',
+  username,
+}: ChatFeedProps) {
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -51,7 +59,13 @@ export function ChatFeed({messages, isThinking, onReplay}: ChatFeedProps) {
             </div>
 
             <div className="mt-1.5 px-1 flex items-center gap-2 text-xs text-[#607E8D] tabular-nums">
-              <span>{isUser ? 'You' : 'Smiley'}</span>
+              <span className="font-bold text-[#3C5C6C]">
+                {isUser
+                  ? username
+                    ? `${buddyName} / ${username}`
+                    : buddyName
+                  : buddyName}
+              </span>
               <span aria-hidden="true">·</span>
               <span>{msg.timestamp}</span>
               {tags.length > 0 && (
@@ -64,7 +78,7 @@ export function ChatFeed({messages, isThinking, onReplay}: ChatFeedProps) {
                 <button
                   type="button"
                   onClick={() => onReplay(msg)}
-                  aria-label="Replay Smiley voice"
+                  aria-label={`Replay ${buddyName} voice`}
                   className="ml-1 inline-flex items-center gap-1 text-[#00859E] hover:text-[#005E70] font-medium cursor-pointer"
                 >
                   <Volume2 className="w-3.5 h-3.5" />
@@ -79,7 +93,7 @@ export function ChatFeed({messages, isThinking, onReplay}: ChatFeedProps) {
       {isThinking && (
         <div className="flex items-start">
           <div className="rounded-2xl rounded-bl-md bg-white border border-[#DDEAF2] px-4 py-3 text-sm text-[#4F7080]">
-            Smiley is thinking up something goofy...
+            {buddyName} is thinking up something goofy...
           </div>
         </div>
       )}

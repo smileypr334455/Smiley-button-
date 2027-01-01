@@ -47,6 +47,10 @@ export const DEFAULT_STATE: CompanionState = {
     autoSpeak: true,
     voiceMode: 'boy',
     sfxEnabled: true,
+    voicePresetId: 'smiley_classic',
+    voicePitch: 1.0,
+    voiceSpeed: 1.0,
+    voiceStyleNote: '',
   },
   buddyName: 'Smiley',
   buddyColor: '#0CA4FD',
@@ -66,6 +70,8 @@ export const DEFAULT_STATE: CompanionState = {
     {id: 'shelf-1', kind: 'bookshelf', x: -3.2, z: -3.2, rotY: 0},
     {id: 'plant-1', kind: 'plant', x: 3.3, z: -3.1, rotY: 0},
   ],
+  customAccessories: [],
+  equippedCustomAccessoryId: null,
 };
 
 export function loadCompanionState(): CompanionState {
@@ -96,6 +102,24 @@ export function loadCompanionState(): CompanionState {
             ? 'girl'
             : 'boy',
         sfxEnabled: parsed.voiceSettings?.sfxEnabled !== false,
+        voicePresetId:
+          typeof parsed.voiceSettings?.voicePresetId === 'string'
+            ? parsed.voiceSettings.voicePresetId
+            : (parsed.voiceSettings?.voiceMode as string) === 'girl'
+              ? 'sunny_spark'
+              : 'smiley_classic',
+        voicePitch:
+          typeof parsed.voiceSettings?.voicePitch === 'number' && Number.isFinite(parsed.voiceSettings.voicePitch)
+            ? Math.max(0.75, Math.min(1.35, parsed.voiceSettings.voicePitch))
+            : 1.0,
+        voiceSpeed:
+          typeof parsed.voiceSettings?.voiceSpeed === 'number' && Number.isFinite(parsed.voiceSettings.voiceSpeed)
+            ? Math.max(0.8, Math.min(1.35, parsed.voiceSettings.voiceSpeed))
+            : 1.0,
+        voiceStyleNote:
+          typeof parsed.voiceSettings?.voiceStyleNote === 'string'
+            ? parsed.voiceSettings.voiceStyleNote.slice(0, 80)
+            : '',
       },
       buddyName: parsed.buddyName || DEFAULT_STATE.buddyName,
       buddyColor: parsed.buddyColor || DEFAULT_STATE.buddyColor,
@@ -111,6 +135,9 @@ export function loadCompanionState(): CompanionState {
       highScoreWins: typeof parsed.highScoreWins === 'number' ? parsed.highScoreWins : 0,
       playerAvatar: parsed.playerAvatar === 'girl' ? 'girl' : 'boy',
       roomItems: Array.isArray(parsed.roomItems) ? parsed.roomItems : DEFAULT_STATE.roomItems,
+      customAccessories: Array.isArray(parsed.customAccessories) ? parsed.customAccessories : [],
+      equippedCustomAccessoryId:
+        typeof parsed.equippedCustomAccessoryId === 'string' ? parsed.equippedCustomAccessoryId : null,
     };
   } catch {
     return DEFAULT_STATE;

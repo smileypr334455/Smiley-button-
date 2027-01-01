@@ -1,9 +1,12 @@
 import 'dotenv/config';
 import express, {type NextFunction, type Request, type Response} from 'express';
+import http from 'http';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
+import {WebSocketServer, WebSocket} from 'ws';
 import {GoogleGenAI} from '@google/genai';
+import {censorProfanity, hasProfanity} from './src/lib/profanity.ts';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -58,28 +61,55 @@ const aiRateLimit = createRateLimiter(
   (req: Request) => (req as AuthedRequest).user?.id || req.ip || 'anon',
 );
 
-// Session signing secret (uses env var if set; otherwise random per-boot in-memory secret)
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+// Session signing secret: uses env var if set; otherwise persists a generated key
+// inside .data/session-secret so server restarts NEVER log users out!
+const SESSION_DATA_DIR = path.resolve(process.cwd(), '.data');
+const SESSION_SECRET_PATH = path.join(SESSION_DATA_DIR, 'session-secret');
+function loadOrCreateSessionSecret(): string {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16) {
+    return process.env.SESSION_SECRET;
+  }
+  try {
+    if (fs.existsSync(SESSION_SECRET_PATH)) {
+      const saved = fs.readFileSync(SESSION_SECRET_PATH, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+  } catch {
+    // Fall through to generate a new secret
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  try {
+    if (!fs.existsSync(SESSION_DATA_DIR)) {
+      fs.mkdirSync(SESSION_DATA_DIR, {recursive: true, mode: 0o700});
+    }
+    fs.writeFileSync(SESSION_SECRET_PATH, generated, {mode: 0o600});
+  } catch {
+    // Keep in-memory fallback if filesystem is read-only
+  }
+  return generated;
+}
+const SESSION_SECRET = loadOrCreateSessionSecret();
 
 const revokedTokens = new Set<string>();
 
-// Shared Gemini client (fast text & vision)
+// Shared Gemini client (fast text & vision — no 60s SDK retry sleep!)
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
     headers: {'User-Agent': 'aistudio-build'},
+    timeout: 9000,
+    retryOptions: {attempts: 1},
   },
 });
 
-// Dedicated v1beta client for TTS & transcription
+// Dedicated v1beta client for TTS & transcription (fail fast in ~50ms on 429!)
 const audioAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   apiVersion: 'v1beta',
   httpOptions: {
     headers: {'User-Agent': 'aistudio-build'},
+    timeout: 6500,
+    retryOptions: {attempts: 1},
   },
 });
 
@@ -109,7 +139,11 @@ interface StoredUser {
   passwordHash: string;
   birthYear: number;
   createdAt: string;
+  isGuest?: boolean;
+  guestExpiresAt?: number;
 }
+
+const GUEST_TRIAL_MS = 10 * 60 * 1000; // 10 minutes free guest play before sign-in required
 
 interface StoredMemory {
   messages: Array<{
@@ -144,6 +178,10 @@ interface StoredMemory {
     autoSpeak: boolean;
     voiceMode: 'boy' | 'girl';
     sfxEnabled: boolean;
+    voicePresetId?: string;
+    voicePitch?: number;
+    voiceSpeed?: number;
+    voiceStyleNote?: string;
   };
   buddyName?: string;
   buddyColor?: string;
@@ -159,6 +197,28 @@ interface StoredMemory {
   highScoreWins?: number;
   playerAvatar?: 'boy' | 'girl';
   roomItems?: Array<{id: string; kind: string; x: number; z: number; rotY: number}>;
+  customAccessories?: Array<{
+    id: string;
+    name: string;
+    createdAt: number;
+    strokes: Array<{
+      id: string;
+      color: string;
+      thickness: number;
+      filled?: boolean;
+      fillColor?: string;
+      springRise?: number;
+      extrudeHeight?: number;
+      surfaceLocked?: boolean;
+      noOutline?: boolean;
+      points: Array<[number, number, number]>;
+    }>;
+    noOutline?: boolean;
+    offset: [number, number, number];
+    rotation: [number, number, number];
+    scale: number;
+  }>;
+  equippedCustomAccessoryId?: string | null;
 }
 
 interface StoreData {
@@ -207,6 +267,10 @@ function defaultMemoryForAge(age: number): StoredMemory {
       autoSpeak: true,
       voiceMode: 'boy',
       sfxEnabled: true,
+      voicePresetId: 'smiley_classic',
+      voicePitch: 1.0,
+      voiceSpeed: 1.0,
+      voiceStyleNote: '',
     },
     buddyName: 'Smiley',
     buddyColor: '#0CA4FD',
@@ -226,6 +290,8 @@ function defaultMemoryForAge(age: number): StoredMemory {
       {id: 'shelf-1', kind: 'bookshelf', x: -3.2, z: -3.2, rotY: 0},
       {id: 'plant-1', kind: 'plant', x: 3.3, z: -3.1, rotY: 0},
     ],
+    customAccessories: [],
+    equippedCustomAccessoryId: null,
   };
 }
 
@@ -241,7 +307,18 @@ const ALLOWED_COLORS = new Set([
   '#00B4D8',
 ]);
 const ALLOWED_HATS = new Set(['none', 'party', 'shades', 'chef', 'cowboy', 'wizard', 'crown', 'halo']);
-const ALLOWED_THEMES = new Set(['sky', 'meadow', 'sunset', 'bubblegum', 'galaxy']);
+const ALLOWED_THEMES = new Set([
+  'sky',
+  'meadow',
+  'sunset',
+  'bubblegum',
+  'ocean',
+  'golden',
+  'lava',
+  'galaxy',
+  'aurora',
+  'space',
+]);
 const ALLOWED_JOKES = new Set([
   'joke-waffle',
   'joke-pickle',
@@ -298,9 +375,30 @@ function normalizeMemory(mem: StoredMemory | undefined, age: number): StoredMemo
           ? 'girl'
           : 'boy',
       sfxEnabled: mem.voiceSettings?.sfxEnabled !== false,
+      voicePresetId:
+        typeof mem.voiceSettings?.voicePresetId === 'string'
+          ? mem.voiceSettings.voicePresetId.slice(0, 40)
+          : (mem.voiceSettings?.voiceMode as string) === 'girl'
+            ? 'sunny_spark'
+            : 'smiley_classic',
+      voicePitch:
+        typeof mem.voiceSettings?.voicePitch === 'number' && Number.isFinite(mem.voiceSettings.voicePitch)
+          ? Math.max(0.75, Math.min(1.35, mem.voiceSettings.voicePitch))
+          : 1.0,
+      voiceSpeed:
+        typeof mem.voiceSettings?.voiceSpeed === 'number' && Number.isFinite(mem.voiceSettings.voiceSpeed)
+          ? Math.max(0.8, Math.min(1.35, mem.voiceSettings.voiceSpeed))
+          : 1.0,
+      voiceStyleNote:
+        typeof mem.voiceSettings?.voiceStyleNote === 'string'
+          ? mem.voiceSettings.voiceStyleNote.slice(0, 80)
+          : '',
     },
     playerAvatar: mem.playerAvatar === 'girl' ? 'girl' : 'boy',
     roomItems: Array.isArray(mem.roomItems) ? mem.roomItems : base.roomItems,
+    customAccessories: Array.isArray(mem.customAccessories) ? mem.customAccessories : [],
+    equippedCustomAccessoryId:
+      typeof mem.equippedCustomAccessoryId === 'string' ? mem.equippedCustomAccessoryId : null,
   };
 }
 
@@ -450,6 +548,7 @@ function publicUser(u: StoredUser) {
     birthYear: u.birthYear,
     age,
     ageGroup: getAgeGroup(age),
+    ...(u.isGuest ? {isGuest: true, guestExpiresAt: u.guestExpiresAt} : {}),
   };
 }
 
@@ -496,6 +595,23 @@ function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): voi
   const user = store.users.find((u) => u.id === userId);
   if (!user) {
     res.status(401).json({error: 'Account not found. Please sign in again!'});
+    return;
+  }
+  const pathName = req.path || '';
+  const allowExpiredGuest =
+    pathName === '/api/auth/upgrade' ||
+    pathName === '/api/auth/signout' ||
+    pathName === '/api/auth/session';
+  if (
+    user.isGuest &&
+    typeof user.guestExpiresAt === 'number' &&
+    Date.now() > user.guestExpiresAt &&
+    !allowExpiredGuest
+  ) {
+    res.status(403).json({
+      error: 'Your guest trial ended! Create a free account or sign in to keep playing.',
+      code: 'GUEST_EXPIRED',
+    });
     return;
   }
   req.user = user;
@@ -560,7 +676,7 @@ EMOTIONS & MEMORY:
 
 CRITICAL ULTRA-FAST OUTPUT FORMAT:
 Start EVERY reply with ONE single compact header tag on the same line, NO markdown, NO JSON, NO asterisks:
-[expression|sfx|moodLabel|disagree|lie|memoryNote|activity|prop] Reply text here (1-2 short natural spoken sentences!)
+[expression|sfx|moodLabel|disagree|lie|memoryNote|activity|prop|motion] Reply text here (1-2 short natural spoken sentences!)
 Where:
 - expression: one of happy, excited, idle, sad, shocked, sigh, mad
 - sfx: one of none, boing, scream, cry, sigh, cheer, grump, gasp
@@ -574,9 +690,10 @@ Where:
   * Use pillow whenever tired/sleepy/nap/goodnight.
   * Use mic whenever singing/song/music/concert/rap.
   * Use chair whenever "sit down"/serious talk/big news/storytime (Smiley sits & rubs his chin!).
+- motion: OPTIONAL freeform body & hand action (empty for natural idle), one of: wave_big, cheer_jump, think_chin, lean_peek, spin_flip, shrug, roast_point, facepalm, stretch_reach, silly_wiggle, sleep_curl, proud_pose, startle_jump, curious_tilt, bounce_groove, salute, cross_arms, peekaboo
 
 Example:
-[happy|none|Chill & impressed|0|0|Likes playing Melon Sandbox|Playing Melon Sandbox|] Whoa, Melon Sandbox! Nice—what kind of contraption are you building in there?`;
+[happy|none|Chill & impressed|0|0|Likes playing Melon Sandbox|Playing Melon Sandbox||lean_peek] Whoa, Melon Sandbox! Nice—what kind of contraption are you building in there?`;
 }
 
 const VALID_EXPRESSIONS = new Set(['happy', 'excited', 'idle', 'sad', 'shocked', 'sigh', 'mad']);
@@ -606,6 +723,27 @@ const VALID_PROPS = new Set([
   'snack',
 ]);
 
+const VALID_MOTIONS = new Set([
+  'wave_big',
+  'cheer_jump',
+  'think_chin',
+  'lean_peek',
+  'spin_flip',
+  'shrug',
+  'roast_point',
+  'facepalm',
+  'stretch_reach',
+  'silly_wiggle',
+  'sleep_curl',
+  'proud_pose',
+  'startle_jump',
+  'curious_tilt',
+  'bounce_groove',
+  'salute',
+  'cross_arms',
+  'peekaboo',
+]);
+
 function parseTaggedReply(raw: string): {
   reply: string;
   expression: string;
@@ -616,6 +754,7 @@ function parseTaggedReply(raw: string): {
   memoryNote: string;
   activityDetected: string;
   prop: string;
+  motion: string;
 } {
   const trimmed = raw.trim();
   const m = trimmed.match(/^\[([^\]]*)\]\s*([\s\S]*)$/);
@@ -630,6 +769,7 @@ function parseTaggedReply(raw: string): {
       memoryNote: '',
       activityDetected: '',
       prop: '',
+      motion: '',
     };
   }
   const parts = m[1].split('|').map((s) => s.trim());
@@ -642,9 +782,11 @@ function parseTaggedReply(raw: string): {
   const activityDetected = parts[6] || '';
   const rawProp = (parts[7] || '').toLowerCase();
   const prop = VALID_PROPS.has(rawProp) ? rawProp : '';
+  const rawMotion = (parts[8] || '').toLowerCase();
+  const motion = VALID_MOTIONS.has(rawMotion) ? rawMotion : '';
   const cleanReply = (m[2] || '').replace(/\*[^*]{1,80}\*/g, '').replace(/\s{2,}/g, ' ').trim();
   const reply = cleanReply || 'Oh snap! Tell me more!';
-  return {reply, expression: expr, sfx, moodLabel, didDisagree, didObviousLie, memoryNote, activityDetected, prop};
+  return {reply, expression: expr, sfx, moodLabel, didDisagree, didObviousLie, memoryNote, activityDetected, prop, motion};
 }
 
 interface ContextPayload {
@@ -789,7 +931,9 @@ app.post('/api/auth/signin', authRateLimit, (req: Request, res: Response) => {
   }
 
   const store = readStore();
-  const user = store.users.find((u) => u.usernameKey === cleanUsername);
+  const user = store.users.find(
+    (u) => !u.isGuest && (u.usernameKey === cleanUsername || u.username.toLowerCase() === cleanUsername),
+  );
   if (!user || !verifyPassword(cleanPassword, user.passwordSalt, user.passwordHash)) {
     res.status(401).json({error: 'Wrong username or password. Try again!'});
     return;
@@ -807,12 +951,124 @@ app.post('/api/auth/signin', authRateLimit, (req: Request, res: Response) => {
   res.json({token, user: publicUser(user), memory});
 });
 
+app.post('/api/auth/guest', authRateLimit, (req: Request, res: Response) => {
+  const store = readStore();
+  // Clean up very old expired guest accounts so store.json stays lean
+  const staleCutoff = Date.now() - 1000 * 60 * 60 * 24;
+  store.users = store.users.filter((u) => {
+    if (u.isGuest && typeof u.guestExpiresAt === 'number' && u.guestExpiresAt < staleCutoff) {
+      delete store.memories[u.id];
+      return false;
+    }
+    return true;
+  });
+
+  const num = Math.floor(1000 + Math.random() * 9000);
+  const guestName = `Guest_${num}`;
+  const randomSecret = crypto.randomBytes(24).toString('hex');
+  const {salt, hash} = hashPassword(randomSecret);
+  const nowYear = new Date().getFullYear();
+  const birthYear = nowYear - 10;
+  const user: StoredUser = {
+    id: crypto.randomUUID(),
+    username: guestName,
+    usernameKey: `${guestName.toLowerCase()}_${crypto.randomBytes(3).toString('hex')}`,
+    passwordSalt: salt,
+    passwordHash: hash,
+    birthYear,
+    createdAt: new Date().toISOString(),
+    isGuest: true,
+    guestExpiresAt: Date.now() + GUEST_TRIAL_MS,
+  };
+
+  store.users.push(user);
+  const age = computeAge(birthYear);
+  store.memories[user.id] = defaultMemoryForAge(age);
+  writeStore(store);
+
+  const token = signToken(user.id);
+  setSessionCookie(req, res, token);
+  res.status(201).json({token, user: publicUser(user), memory: normalizeMemory(store.memories[user.id], age)});
+});
+
+app.post('/api/auth/upgrade', authRateLimit, requireAuth, (req: AuthedRequest, res: Response) => {
+  const current = req.user!;
+  if (!current.isGuest) {
+    res.status(400).json({error: 'You already have a full account!'});
+    return;
+  }
+
+  const {username, password, birthYear} = req.body as {
+    username?: string;
+    password?: string;
+    birthYear?: number | string;
+  };
+  const cleanUsername = typeof username === 'string' ? username.trim() : '';
+  if (!/^[a-zA-Z0-9_]{3,20}$/.test(cleanUsername)) {
+    res.status(400).json({error: 'Username must be 3–20 letters, numbers, or underscores.'});
+    return;
+  }
+  const cleanPassword = typeof password === 'string' ? password : '';
+  if (cleanPassword.length < 6 || cleanPassword.length > 64) {
+    res.status(400).json({error: 'Password must be at least 6 characters long.'});
+    return;
+  }
+  const nowYear = new Date().getFullYear();
+  const parsedYear = Number(birthYear);
+  if (!Number.isInteger(parsedYear) || parsedYear < nowYear - 100 || parsedYear > nowYear - 2) {
+    res.status(400).json({
+      error: `Please pick a birth year between ${nowYear - 100} and ${nowYear - 2}.`,
+    });
+    return;
+  }
+
+  const store = readStore();
+  const key = cleanUsername.toLowerCase();
+  if (store.users.some((u) => u.id !== current.id && u.usernameKey === key)) {
+    res.status(409).json({error: 'That username is already taken! Try adding a cool number.'});
+    return;
+  }
+  const stored = store.users.find((u) => u.id === current.id);
+  if (!stored) {
+    res.status(404).json({error: 'Guest session not found. Please start again!'});
+    return;
+  }
+
+  const {salt, hash} = hashPassword(cleanPassword);
+  stored.username = cleanUsername;
+  stored.usernameKey = key;
+  stored.passwordSalt = salt;
+  stored.passwordHash = hash;
+  stored.birthYear = parsedYear;
+  delete stored.isGuest;
+  delete stored.guestExpiresAt;
+  writeStore(store);
+
+  // Sync upgraded username to community house if already joined
+  if (communityState.members[stored.id]) {
+    communityState.members[stored.id].username = cleanUsername;
+    scheduleCommunitySave();
+    broadcastAll({
+      type: 'community:member_upsert',
+      member: getPublicMember(communityState.members[stored.id]),
+      totalWings: getTotalWings(),
+      onlineCount: liveClients.size,
+    });
+  }
+
+  const age = computeAge(parsedYear);
+  const memory = normalizeMemory(store.memories[stored.id], age);
+  const token = signToken(stored.id);
+  setSessionCookie(req, res, token);
+  res.json({token, user: publicUser(stored), memory});
+});
+
 app.get('/api/auth/session', requireAuth, (req: AuthedRequest, res: Response) => {
   const store = readStore();
   const user = req.user!;
   const age = computeAge(user.birthYear);
   const memory = normalizeMemory(store.memories[user.id], age);
-  const freshToken = req.authToken || signToken(user.id);
+  const freshToken = signToken(user.id);
   setSessionCookie(req, res, freshToken);
   res.json({token: freshToken, user: publicUser(user), memory});
 });
@@ -945,6 +1201,24 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
           ? 'girl'
           : 'boy',
       sfxEnabled: incoming.voiceSettings?.sfxEnabled !== false,
+      voicePresetId:
+        typeof incoming.voiceSettings?.voicePresetId === 'string'
+          ? cleanStr(incoming.voiceSettings.voicePresetId, 40)
+          : (incoming.voiceSettings?.voiceMode as string) === 'girl'
+            ? 'sunny_spark'
+            : 'smiley_classic',
+      voicePitch:
+        typeof incoming.voiceSettings?.voicePitch === 'number' && Number.isFinite(incoming.voiceSettings.voicePitch)
+          ? Math.max(0.75, Math.min(1.35, incoming.voiceSettings.voicePitch))
+          : 1.0,
+      voiceSpeed:
+        typeof incoming.voiceSettings?.voiceSpeed === 'number' && Number.isFinite(incoming.voiceSettings.voiceSpeed)
+          ? Math.max(0.8, Math.min(1.35, incoming.voiceSettings.voiceSpeed))
+          : 1.0,
+      voiceStyleNote:
+        typeof incoming.voiceSettings?.voiceStyleNote === 'string'
+          ? cleanStr(incoming.voiceSettings.voiceStyleNote, 80)
+          : '',
     },
     buddyName: sanitizeBuddyNameServer(incoming.buddyName),
     buddyColor:
@@ -1000,6 +1274,11 @@ app.put('/api/memory', requireAuth, (req: AuthedRequest, res: Response) => {
             rotY: Number.isFinite(Number(r.rotY)) ? Number(r.rotY) : 0,
           }))
       : [],
+    customAccessories: sanitizeCustomAccessories(incoming.customAccessories),
+    equippedCustomAccessoryId:
+      typeof incoming.equippedCustomAccessoryId === 'string' && incoming.equippedCustomAccessoryId.length <= 64
+        ? incoming.equippedCustomAccessoryId
+        : null,
   };
 
   store.memories[user.id] = sanitized;
@@ -1384,7 +1663,7 @@ async function callGeminiTtsDirect(
         ].join('\n'),
       };
 
-  const timeoutMs = model === 'gemini-2.5-flash-preview-tts' ? 6500 : 5200;
+  const timeoutMs = model === 'gemini-2.5-flash-preview-tts' ? 5500 : 6000;
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
     {
@@ -1415,9 +1694,8 @@ async function callGeminiTtsDirect(
 
   if (res.status === 429) {
     const errText = await res.text().catch(() => '');
-    const isDaily = errText.includes('PerDay') || errText.includes('per day');
-    ttsModelCooldowns.set(model, Date.now() + (isDaily ? 25 * 60 * 1000 : 40 * 1000));
-    console.warn(`TTS model ${model} rate-limited (${isDaily ? 'daily' : 'minute'}); switching bucket with same locked voice ${voiceName}.`);
+    const cooldownMs = parseRetryCooldownMs(errText);
+    ttsModelCooldowns.set(model, Date.now() + cooldownMs);
     return null;
   }
 
@@ -1447,18 +1725,143 @@ async function callGeminiTtsDirect(
   return {audioBase64: inline.data, mimeType: inline.mimeType || 'audio/wav'};
 }
 
-// Fast-first ordering across separate Gemini TTS quota buckets (all support Puck & Leda!)
+// Fast-first ordering across separate Gemini TTS quota buckets (3.8-flash-tts streams first byte in ~0.8s!)
 const FAST_LOCKED_GEMINI_MODELS = [
-  'gemini-3.8-flash-lite-tts',
-  'gemini-3.1-flash-tts-preview',
   'gemini-3.8-flash-tts',
   'gemini-2.5-flash-preview-tts',
+  'gemini-3.1-flash-tts-preview',
+  'gemini-3.8-flash-lite-tts',
 ];
 
 const LOCKED_GEMINI_VOICES: Record<'boy' | 'girl', string> = {
   boy: 'Puck',
   girl: 'Leda',
 };
+
+const VOICE_PRESET_SERVER_MAP: Record<string, {voice: string; style: string}> = {
+  smiley_classic: {
+    voice: 'Puck',
+    style: 'Cheeky, goofy, lively, playful animated boy companion voice (classic Smiley buddy energy) with smooth delivery',
+  },
+  sunny_spark: {
+    voice: 'Leda',
+    style: 'Bright, goofy, lively, playful animated girl companion voice with warm smile, smooth tone, and bouncy energy',
+  },
+  velvet_goof: {
+    voice: 'Charon',
+    style: 'Silky-smooth, velvety, overly confident radio host trying to be hilariously goofy and charming with buttery pacing',
+  },
+  cozy_mellow: {
+    voice: 'Aoede',
+    style: 'Ultra-smooth, warm, cozy, slightly silly best-friend storyteller voice with relaxed melodic delivery',
+  },
+  squeak_pop: {
+    voice: 'Zephyr',
+    style: 'Peppy, light, super cheerful cartoon buddy voice with playful squeaks of excitement and smooth crisp diction',
+  },
+  dr_wobble: {
+    voice: 'Fenrir',
+    style: 'Big, dramatic, theatrical cartoon inventor voice who is goofy, expressive, warm, and super fun to listen to',
+  },
+  turbo_kid: {
+    voice: 'Orus',
+    style: 'Energetic, smooth, friendly gamer sidekick voice with goofy dramatic reactions and upbeat rhythm',
+  },
+  bubble_cloud: {
+    voice: 'Kore',
+    style: 'Gentle, silky-smooth, sweet daydreamer buddy voice with playful goofy charm and soft giggles',
+  },
+};
+
+function resolveVoicePreset(voicePresetId?: string, voiceMode?: string) {
+  if (voicePresetId && VOICE_PRESET_SERVER_MAP[voicePresetId]) {
+    return {id: voicePresetId, ...VOICE_PRESET_SERVER_MAP[voicePresetId]};
+  }
+  const mode: 'boy' | 'girl' =
+    voiceMode === 'girl' || voiceMode === 'cartoon' ? 'girl' : 'boy';
+  const fallbackId = mode === 'girl' ? 'sunny_spark' : 'smiley_classic';
+  return {id: fallbackId, voice: LOCKED_GEMINI_VOICES[mode], style: VOICE_PRESET_SERVER_MAP[fallbackId].style};
+}
+
+/** Parse exact cooldown from Gemini 429 errors (e.g. "Please retry in 9h45m7s" or PerDay quota). */
+function parseRetryCooldownMs(errText: string): number {
+  const match = errText.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (match && (match[1] || match[2] || match[3])) {
+    const h = Number(match[1] || 0);
+    const m = Number(match[2] || 0);
+    const s = Number(match[3] || 0);
+    const totalMs = Math.ceil((h * 3600 + m * 60 + s) * 1000);
+    if (totalMs > 0) return Math.min(totalMs, 12 * 60 * 60 * 1000);
+  }
+  const isDaily = /PerDay|per day|requests per day/i.test(errText);
+  return isDaily ? 60 * 60 * 1000 : 45 * 1000;
+}
+
+function getMinTtsRetryAfterSec(models: string[], now = Date.now()): number {
+  let minRemaining = Infinity;
+  for (const m of models) {
+    const until = ttsModelCooldowns.get(m) || 0;
+    const rem = Math.max(1, Math.ceil((until - now) / 1000));
+    if (rem < minRemaining) minRemaining = rem;
+  }
+  return Number.isFinite(minRemaining) ? minRemaining : 60;
+}
+
+const SAFE_HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+function sanitizeCustomAccessories(raw: unknown): NonNullable<StoredMemory['customAccessories']> {
+  if (!Array.isArray(raw)) return [];
+  const clampNum = (v: unknown, min: number, max: number, fallback = 0) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n * 1000) / 1000));
+  };
+  return raw
+    .slice(0, 20)
+    .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === 'object'))
+    .map((a) => {
+      const rawStrokes = Array.isArray(a.strokes) ? a.strokes : [];
+      const strokes = rawStrokes
+        .slice(0, 120)
+        .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+        .map((s) => {
+          const pts = Array.isArray(s.points) ? s.points : [];
+          const cleanPts: Array<[number, number, number]> = pts
+            .slice(0, 260)
+            .filter((p): p is unknown[] => Array.isArray(p) && p.length >= 3)
+            .map((p) => [clampNum(p[0], -2, 2), clampNum(p[1], -2, 2.5), clampNum(p[2], -2, 2)]);
+          const col = typeof s.color === 'string' && SAFE_HEX_COLOR.test(s.color) ? s.color : '#FF5D8F';
+          const fillCol =
+            typeof s.fillColor === 'string' && SAFE_HEX_COLOR.test(s.fillColor) ? s.fillColor : undefined;
+          return {
+            id: cleanStr(s.id, 48) || crypto.randomUUID(),
+            color: col,
+            thickness: clampNum(s.thickness, 0.015, 0.16, 0.05),
+            ...(s.filled ? {filled: true} : {}),
+            ...(fillCol ? {fillColor: fillCol} : {}),
+            ...(typeof s.springRise === 'number' ? {springRise: clampNum(s.springRise, 0, 2.2, 0)} : {}),
+            ...(typeof s.extrudeHeight === 'number' ? {extrudeHeight: clampNum(s.extrudeHeight, 0.04, 2.2, 0.08)} : {}),
+            ...(s.surfaceLocked ? {surfaceLocked: true} : {}),
+            ...(s.noOutline ? {noOutline: true} : {}),
+            points: cleanPts,
+          };
+        })
+        .filter((s) => s.points.length >= 2);
+      const off = Array.isArray(a.offset) ? a.offset : [0, 0.85, 0];
+      const rot = Array.isArray(a.rotation) ? a.rotation : [0, 0, 0];
+      return {
+        id: cleanStr(a.id, 48) || crypto.randomUUID(),
+        name: cleanStr(a.name, 28).trim() || 'Custom Creation',
+        createdAt: Number.isFinite(Number(a.createdAt)) ? Number(a.createdAt) : Date.now(),
+        strokes,
+        ...(a.noOutline ? {noOutline: true} : {}),
+        offset: [clampNum(off[0], -2, 2), clampNum(off[1], -1.6, 2.2, 0.85), clampNum(off[2], -2, 2)] as [number, number, number],
+        rotation: [clampNum(rot[0], -3.15, 3.15), clampNum(rot[1], -3.15, 3.15), clampNum(rot[2], -3.15, 3.15)] as [number, number, number],
+        scale: clampNum(a.scale, 0.25, 2.5, 1),
+      };
+    })
+    .filter((a) => a.strokes.length > 0);
+}
 
 function storeTtsCache(
   key: string,
@@ -1475,11 +1878,13 @@ function storeTtsCache(
 // Switches ONLY across quota buckets that keep the EXACT SAME voice identity!
 app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
   try {
-    const {text, expression, style, voiceMode} = req.body as {
+    const {text, expression, style, voiceMode, voicePresetId, voiceStyleNote} = req.body as {
       text?: string;
       style?: string;
       expression?: string;
       voiceMode?: string;
+      voicePresetId?: string;
+      voiceStyleNote?: string;
     };
 
     const rawText = typeof text === 'string' ? text.trim().slice(0, 420) : '';
@@ -1491,9 +1896,11 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
 
     const mode: 'boy' | 'girl' =
       voiceMode === 'girl' || voiceMode === 'cartoon' ? 'girl' : 'boy';
-    const voiceName = LOCKED_GEMINI_VOICES[mode];
+    const preset = resolveVoicePreset(voicePresetId, voiceMode);
+    const voiceName = preset.voice;
+    const cleanNote = typeof voiceStyleNote === 'string' ? voiceStyleNote.trim().slice(0, 80) : '';
     const exprKey = expression || 'happy';
-    const cacheKey = `gemini-locked|${mode}|${voiceName}|${exprKey}|${cleanText.toLowerCase()}`;
+    const cacheKey = `gemini-preset|${preset.id}|${voiceName}|${exprKey}|${cleanNote.toLowerCase()}|${cleanText.toLowerCase()}`;
     const cached = ttsCache.get(cacheKey);
     if (cached) {
       res.json({...cached, cached: true});
@@ -1506,19 +1913,28 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
       return;
     }
 
-    const defaultStyle =
-      mode === 'girl'
-        ? 'Bright, goofy, lively, playful animated girl companion voice with warm smile and bouncy energy'
-        : 'Cheeky, goofy, lively, playful animated boy companion voice (classic Smiley buddy energy) with big personality';
-    const finalStyle =
-      typeof style === 'string' && style.trim().length > 4
-        ? `${defaultStyle}. ${style.trim().slice(0, 120)}`
-        : defaultStyle;
+    const defaultStyle = preset.style;
+    const extraParts = [
+      cleanNote ? `Extra goofy vibe: ${cleanNote}` : '',
+      typeof style === 'string' && style.trim().length > 4 ? style.trim().slice(0, 120) : '',
+    ].filter(Boolean);
+    const finalStyle = extraParts.length ? `${defaultStyle}. ${extraParts.join('. ')}` : defaultStyle;
 
-    // Try all non-cooled-down buckets first, then cooled-down buckets as a last attempt
+    // Try ONLY non-cooled-down buckets so exhausted Free Tier daily quotas are never re-hammered
     const now = Date.now();
-    const ready = FAST_LOCKED_GEMINI_MODELS.filter((m) => (ttsModelCooldowns.get(m) || 0) <= now);
-    const orderedModels = ready.length > 0 ? ready : FAST_LOCKED_GEMINI_MODELS;
+    const orderedModels = FAST_LOCKED_GEMINI_MODELS.filter(
+      (m) => (ttsModelCooldowns.get(m) || 0) <= now,
+    );
+    if (orderedModels.length === 0) {
+      const retryAfterSec = getMinTtsRetryAfterSec(FAST_LOCKED_GEMINI_MODELS, now);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Daily free Gemini voice limit reached.',
+        quotaExhausted: true,
+        retryAfterSec,
+      });
+      return;
+    }
 
     for (const model of orderedModels) {
       try {
@@ -1542,8 +1958,26 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
           return;
         }
       } catch (err) {
-        console.warn(`TTS bucket ${model} failed for ${voiceName}:`, err instanceof Error ? err.message : err);
+        const m = err instanceof Error ? err.message : String(err);
+        if (/429|quota|RESOURCE_EXHAUSTED/i.test(m)) {
+          ttsModelCooldowns.set(model, Date.now() + parseRetryCooldownMs(m));
+        }
       }
+    }
+
+    const afterNow = Date.now();
+    const anyReady = FAST_LOCKED_GEMINI_MODELS.some(
+      (m) => (ttsModelCooldowns.get(m) || 0) <= afterNow,
+    );
+    if (!anyReady) {
+      const retryAfterSec = getMinTtsRetryAfterSec(FAST_LOCKED_GEMINI_MODELS, afterNow);
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Daily free Gemini voice limit reached.',
+        quotaExhausted: true,
+        retryAfterSec,
+      });
+      return;
     }
 
     res.status(502).json({error: 'Voice service is busy—tap replay in a moment!'});
@@ -1556,11 +1990,13 @@ app.post('/api/tts', requireAuth, aiRateLimit, async (req: AuthedRequest, res: R
 
 // --- Low-latency streaming TTS (starts speaking in ~0.5-1s using raw 24kHz PCM!) ---
 app.post('/api/tts/stream', requireAuth, aiRateLimit, async (req: AuthedRequest, res: Response) => {
-  const {text, expression, style, voiceMode} = req.body as {
+  const {text, expression, style, voiceMode, voicePresetId, voiceStyleNote} = req.body as {
     text?: string;
     style?: string;
     expression?: string;
     voiceMode?: string;
+    voicePresetId?: string;
+    voiceStyleNote?: string;
   };
 
   const rawText = typeof text === 'string' ? text.trim().slice(0, 420) : '';
@@ -1570,11 +2006,11 @@ app.post('/api/tts/stream', requireAuth, aiRateLimit, async (req: AuthedRequest,
     return;
   }
 
-  const mode: 'boy' | 'girl' =
-    voiceMode === 'girl' || voiceMode === 'cartoon' ? 'girl' : 'boy';
-  const voiceName = LOCKED_GEMINI_VOICES[mode];
+  const preset = resolveVoicePreset(voicePresetId, voiceMode);
+  const voiceName = preset.voice;
+  const cleanNote = typeof voiceStyleNote === 'string' ? voiceStyleNote.trim().slice(0, 80) : '';
   const exprKey = expression || 'happy';
-  const cacheKey = `gemini-locked|${mode}|${voiceName}|${exprKey}|${cleanText.toLowerCase()}`;
+  const cacheKey = `gemini-preset|${preset.id}|${voiceName}|${exprKey}|${cleanNote.toLowerCase()}|${cleanText.toLowerCase()}`;
   const cached = ttsCache.get(cacheKey);
   if (cached) {
     res.setHeader('Content-Type', cached.mimeType || 'audio/wav');
@@ -1590,88 +2026,132 @@ app.post('/api/tts/stream', requireAuth, aiRateLimit, async (req: AuthedRequest,
     return;
   }
 
-  const defaultStyle =
-    mode === 'girl'
-      ? 'Bright, goofy, lively, playful animated girl companion voice with warm smile and bouncy energy'
-      : 'Cheeky, goofy, lively, playful animated boy companion voice with big personality';
-  const finalStyle =
-    typeof style === 'string' && style.trim().length > 4
-      ? `${defaultStyle}. ${style.trim().slice(0, 120)}`
-      : defaultStyle;
+  const extraParts = [
+    cleanNote ? `Extra goofy vibe: ${cleanNote}` : '',
+    typeof style === 'string' && style.trim().length > 4 ? style.trim().slice(0, 120) : '',
+  ].filter(Boolean);
+  const finalStyle = extraParts.length ? `${preset.style}. ${extraParts.join('. ')}` : preset.style;
 
   let headersSent = false;
   const pcmChunks: Buffer[] = [];
   let clientClosed = false;
-  req.on('close', () => {
-    clientClosed = true;
+  // IMPORTANT: Listen on `res`, NOT `req` — in Node 18+/Express, `req.on('close')`
+  // fires immediately after express.json() reads the POST body, before audio even starts!
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
   });
 
-  try {
-    const stream = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text: cleanText,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: finalStyle,
-            },
-          ],
-        },
-      ],
-      response_format: {type: 'audio'},
-      generation_config: {
-        speech_config: [{language: 'en-US', voice: voiceName}],
-      },
-      stream: true,
-      store: false,
+  const now = Date.now();
+  const streamModels = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+  const streamCandidates = streamModels.filter((m) => (ttsModelCooldowns.get(m) || 0) <= now);
+
+  if (streamCandidates.length === 0) {
+    // Skip straight to 429 so client switches cleanly to fallback without log spam or waiting
+    const retryAfterSec = getMinTtsRetryAfterSec(streamModels, now);
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: 'Streaming voice daily limit reached.',
+      quotaExhausted: true,
+      retryAfterSec,
     });
+    return;
+  }
 
-    for await (const event of stream) {
-      if (clientClosed) break;
-      if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
-        const chunk = Buffer.from(event.delta.data, 'base64');
-        if (!headersSent) {
-          res.setHeader('Content-Type', 'application/octet-stream');
-          res.setHeader('X-Audio-Format', 'pcm16');
-          res.setHeader('X-Sample-Rate', '24000');
-          res.setHeader('Cache-Control', 'no-cache');
-          res.flushHeaders?.();
-          headersSent = true;
+  for (const model of streamCandidates) {
+    if (clientClosed) break;
+    try {
+      const stream = await audioAi.interactions.create({
+        model,
+        input: [
+          {
+            type: 'text',
+            text: cleanText,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: finalStyle,
+              },
+            ],
+          },
+        ],
+        response_format: {type: 'audio'},
+        generation_config: {
+          speech_config: [{language: 'en-US', voice: voiceName}],
+        },
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (clientClosed) break;
+        if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+          const chunk = Buffer.from(event.delta.data, 'base64');
+          if (!headersSent) {
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('X-Audio-Format', 'pcm16');
+            res.setHeader('X-Sample-Rate', '24000');
+            res.setHeader('Cache-Control', 'no-cache');
+            res.flushHeaders?.();
+            headersSent = true;
+          }
+          pcmChunks.push(chunk);
+          res.write(chunk);
         }
-        pcmChunks.push(chunk);
-        res.write(chunk);
       }
-    }
 
-    if (headersSent) {
-      res.end();
-      if (!clientClosed && pcmChunks.length > 0) {
-        const fullPcm = Buffer.concat(pcmChunks).toString('base64');
-        storeTtsCache(cacheKey, {
-          audioBase64: pcm16ToWavBase64(fullPcm, 24000, 1),
-          mimeType: 'audio/wav',
-          provider: `gemini-${mode}`,
-          voice: voiceName,
-        });
-      }
-      return;
-    }
-
-    res.status(502).json({error: 'Empty voice stream.'});
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    console.warn('Streaming TTS fallback:', msg);
-    if (!headersSent && !res.headersSent) {
-      res.status(502).json({error: 'Streaming voice unavailable.'});
-    } else {
-      try {
+      if (headersSent) {
         res.end();
-      } catch {
-        // Ignore
+        if (!clientClosed && pcmChunks.length > 0) {
+          const fullPcm = Buffer.concat(pcmChunks).toString('base64');
+          storeTtsCache(cacheKey, {
+            audioBase64: pcm16ToWavBase64(fullPcm, 24000, 1),
+            mimeType: 'audio/wav',
+            provider: `gemini-${model}`,
+            voice: voiceName,
+          });
+        }
+        return;
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (headersSent) {
+        try {
+          res.end();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      if (/429|quota|RESOURCE_EXHAUSTED/i.test(msg)) {
+        ttsModelCooldowns.set(model, Date.now() + parseRetryCooldownMs(msg));
+      } else {
+        console.warn(`Streaming TTS (${model}) failed:`, msg);
+        ttsModelCooldowns.set(model, Date.now() + 2 * 60 * 1000);
+      }
+    }
+  }
+
+  if (!headersSent && !res.headersSent) {
+    const afterNow = Date.now();
+    const retryAfterSec = getMinTtsRetryAfterSec(streamModels, afterNow);
+    const allRateLimited = streamModels.every((m) => (ttsModelCooldowns.get(m) || 0) > afterNow);
+    if (allRateLimited) {
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.status(429).json({
+        error: 'Streaming voice daily limit reached.',
+        quotaExhausted: true,
+        retryAfterSec,
+      });
+    } else {
+      res.status(502).json({error: 'Streaming voice unavailable.'});
+    }
+  } else if (!res.writableEnded) {
+    try {
+      res.end();
+    } catch {
+      // Ignore
     }
   }
 });
@@ -1717,6 +2197,259 @@ app.post('/api/transcribe', requireAuth, aiRateLimit, async (req: AuthedRequest,
   }
 });
 
+// --- REAL-TIME EXPANDING COZY COMMUNITY HOUSE (WebSockets + persistent state) ---
+const COMMUNITY_STORE_PATH = path.join(DATA_DIR, 'community.json');
+const WING_CAPACITY = 6;
+const WING_SIZE = 12;
+
+interface PersistedCommunityMember {
+  userId: string;
+  username: string;
+  buddyName: string;
+  buddyColor: string;
+  voicePresetId?: string;
+  customAccessory: NonNullable<StoredMemory['customAccessories']>[number] | null;
+  wingIndex: number;
+  x: number;
+  z: number;
+  yaw: number;
+  status: 'chatting' | 'sleepy' | 'waving' | 'grooving' | 'rootbeer';
+  expression: string;
+  lastBubble?: {text: string; at: number};
+  lastSeenAt: number;
+}
+
+interface PersistedCommunityMessage {
+  id: string;
+  wingIndex: number;
+  fromUserId: string;
+  fromBuddyName: string;
+  fromUsername: string;
+  fromColor: string;
+  text: string;
+  timestamp: number;
+  kind: 'chat' | 'smiley_talk' | 'system';
+  toUserId?: string;
+  toBuddyName?: string;
+}
+
+interface PersistedFriendRequest {
+  id: string;
+  fromUserId: string;
+  fromUsername: string;
+  fromBuddyName: string;
+  toUserId: string;
+  createdAt: number;
+}
+
+interface CommunityStoreData {
+  members: Record<string, PersistedCommunityMember>;
+  friendships: Array<[string, string]>;
+  friendRequests: PersistedFriendRequest[];
+  messages: PersistedCommunityMessage[];
+}
+
+function readCommunityStore(): CommunityStoreData {
+  try {
+    if (!fs.existsSync(COMMUNITY_STORE_PATH)) {
+      return {members: {}, friendships: [], friendRequests: [], messages: []};
+    }
+    const raw = JSON.parse(fs.readFileSync(COMMUNITY_STORE_PATH, 'utf8')) as Partial<CommunityStoreData>;
+    return {
+      members: raw.members && typeof raw.members === 'object' ? raw.members : {},
+      friendships: Array.isArray(raw.friendships) ? raw.friendships : [],
+      friendRequests: Array.isArray(raw.friendRequests) ? raw.friendRequests : [],
+      messages: Array.isArray(raw.messages) ? raw.messages : [],
+    };
+  } catch {
+    return {members: {}, friendships: [], friendRequests: [], messages: []};
+  }
+}
+
+let communitySaveTimer: ReturnType<typeof setTimeout> | null = null;
+const communityState: CommunityStoreData = readCommunityStore();
+function scheduleCommunitySave() {
+  if (communitySaveTimer) return;
+  communitySaveTimer = setTimeout(() => {
+    communitySaveTimer = null;
+    try {
+      fs.mkdirSync(DATA_DIR, {recursive: true});
+      fs.writeFileSync(COMMUNITY_STORE_PATH, JSON.stringify(communityState), 'utf8');
+    } catch {
+      // Ignore write errors
+    }
+  }, 600);
+}
+
+// Track live authenticated WebSocket connections per userId
+const liveClients = new Map<string, Set<WebSocket>>();
+// Track active co-op rooms: roomId -> Set of userIds
+const coopRooms = new Map<string, Set<string>>();
+const userCoopRoom = new Map<string, string>();
+
+function getWingGridServer(wingIndex: number): {gx: number; gz: number} {
+  if (wingIndex <= 0) return {gx: 0, gz: 0};
+  let x = 0;
+  let z = 0;
+  let step = 1;
+  let count = 0;
+  while (count < wingIndex) {
+    for (let i = 0; i < step && count < wingIndex; i++) { x += 1; count += 1; }
+    for (let i = 0; i < step && count < wingIndex; i++) { z -= 1; count += 1; }
+    step += 1;
+    for (let i = 0; i < step && count < wingIndex; i++) { x -= 1; count += 1; }
+    for (let i = 0; i < step && count < wingIndex; i++) { z += 1; count += 1; }
+    step += 1;
+  }
+  return {gx: x, gz: z};
+}
+
+function getWingCenterServer(wingIndex: number): {cx: number; cz: number} {
+  const {gx, gz} = getWingGridServer(wingIndex);
+  return {cx: gx * WING_SIZE, cz: gz * WING_SIZE};
+}
+
+function allocateWingIndex(): number {
+  const counts = new Map<number, number>();
+  for (const m of Object.values(communityState.members)) {
+    counts.set(m.wingIndex, (counts.get(m.wingIndex) || 0) + 1);
+  }
+  let idx = 0;
+  while ((counts.get(idx) || 0) >= WING_CAPACITY && idx < 500) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function isFriends(a: string, b: string): boolean {
+  return communityState.friendships.some(([u1, u2]) => (u1 === a && u2 === b) || (u1 === b && u2 === a));
+}
+
+function getTotalWings(): number {
+  let maxWing = 0;
+  for (const m of Object.values(communityState.members)) {
+    if (m.wingIndex > maxWing) maxWing = m.wingIndex;
+  }
+  return maxWing + 1;
+}
+
+function getPublicMember(m: PersistedCommunityMember) {
+  return {
+    ...m,
+    online: (liveClients.get(m.userId)?.size || 0) > 0,
+  };
+}
+
+function getFriendsForUser(userId: string) {
+  const ids = new Set<string>();
+  for (const [a, b] of communityState.friendships) {
+    if (a === userId) ids.add(b);
+    if (b === userId) ids.add(a);
+  }
+  const store = readStore();
+  return Array.from(ids).map((fid) => {
+    const member = communityState.members[fid];
+    const u = store.users.find((x) => x.id === fid);
+    const mem = store.memories[fid];
+    return {
+      userId: fid,
+      username: member?.username || u?.username || 'Friend',
+      buddyName: member?.buddyName || mem?.buddyName || 'Smiley',
+      buddyColor: member?.buddyColor || mem?.buddyColor || '#0CA4FD',
+      online: (liveClients.get(fid)?.size || 0) > 0,
+      wingIndex: member ? member.wingIndex : null,
+    };
+  });
+}
+
+function sendJsonToSocket(ws: WebSocket, payload: Record<string, unknown>) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function sendToUser(userId: string, payload: Record<string, unknown>) {
+  const set = liveClients.get(userId);
+  if (!set) return;
+  const raw = JSON.stringify(payload);
+  for (const ws of set) {
+    if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+  }
+}
+
+function broadcastAll(payload: Record<string, unknown>, excludeUserId?: string) {
+  const raw = JSON.stringify(payload);
+  for (const [uid, set] of liveClients) {
+    if (excludeUserId && uid === excludeUserId) continue;
+    for (const ws of set) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(raw);
+    }
+  }
+}
+
+function appendCommunityMessage(msg: PersistedCommunityMessage) {
+  communityState.messages.push(msg);
+  if (communityState.messages.length > 350) {
+    communityState.messages.splice(0, communityState.messages.length - 350);
+  }
+  scheduleCommunitySave();
+  broadcastAll({type: 'community:message', message: msg});
+}
+
+function buildSnapshotPayload(userId: string) {
+  const joined = Boolean(communityState.members[userId]);
+  const selfWing = communityState.members[userId]?.wingIndex ?? 0;
+  return {
+    type: 'community:snapshot',
+    joined,
+    totalWings: getTotalWings(),
+    totalMembers: Object.keys(communityState.members).length,
+    onlineCount: liveClients.size,
+    members: Object.values(communityState.members).map(getPublicMember),
+    messages: communityState.messages.filter((m) => m.wingIndex === selfWing).slice(-60),
+    allRecentMessages: communityState.messages.slice(-120),
+    friends: getFriendsForUser(userId),
+    friendRequests: communityState.friendRequests.filter((r) => r.toUserId === userId),
+  };
+}
+
+function getEquippedCustomAccessory(mem: StoredMemory | undefined) {
+  if (!mem || !mem.equippedCustomAccessoryId || !Array.isArray(mem.customAccessories)) return null;
+  return mem.customAccessories.find((a) => a.id === mem.equippedCustomAccessoryId) || null;
+}
+
+async function generateSmileyBanter(
+  a: PersistedCommunityMember,
+  b: PersistedCommunityMember,
+): Promise<[string, string]> {
+  const fallbackA = `Hey ${b.buddyName}! Welcome to the cozy house—want some hot cocoa?`;
+  const fallbackB = `Ooh yes ${a.buddyName}! Love your look—best hangout ever!`;
+  if (!process.env.GEMINI_API_KEY) return [fallbackA, fallbackB];
+  try {
+    const resp = await ai.interactions.create({
+      model: FAST_CHAT_MODEL,
+      input: [
+        {
+          type: 'text',
+          text:
+            `Write a super short, cute, goofy 2-line conversation between two cartoon Smiley buddies meeting in a cozy living room house.\n` +
+            `Buddy 1: "${a.buddyName}" (color ${a.buddyColor}, owner ${a.username}).\n` +
+            `Buddy 2: "${b.buddyName}" (color ${b.buddyColor}, owner ${b.username}).\n` +
+            `Return strict JSON only: {"lineA":"<=14 words","lineB":"<=14 words"} — kid-safe, warm, silly, playful.`,
+        },
+      ],
+      store: false,
+    });
+    const raw = (resp.output_text || '').replace(/```json|```/g, '').trim();
+    const parsed = JSON.parse(raw) as {lineA?: string; lineB?: string};
+    const lineA = typeof parsed.lineA === 'string' && parsed.lineA.trim() ? parsed.lineA.trim().slice(0, 110) : fallbackA;
+    const lineB = typeof parsed.lineB === 'string' && parsed.lineB.trim() ? parsed.lineB.trim().slice(0, 110) : fallbackB;
+    return [lineA, lineB];
+  } catch {
+    return [fallbackA, fallbackB];
+  }
+}
+
 async function start() {
   const distDir = path.resolve(process.cwd(), 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
@@ -1735,8 +2468,457 @@ async function start() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Smiley server listening on http://localhost:${PORT}`);
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({server, path: '/ws/community'});
+
+  const talkCooldown = new Map<string, number>();
+
+  wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+    // Authenticate using ?token=... OR sb_session HttpOnly cookie
+    const parsedUrl = new URL(req.url || '/ws/community', 'http://localhost');
+    const queryToken = parsedUrl.searchParams.get('token') || '';
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const token = queryToken || cookies[SESSION_COOKIE_NAME] || '';
+    const userId = verifyToken(token);
+    if (!userId) {
+      ws.close(4001, 'Unauthorized');
+      return;
+    }
+    const store = readStore();
+    const user = store.users.find((u) => u.id === userId);
+    if (!user) {
+      ws.close(4001, 'User not found');
+      return;
+    }
+
+    let set = liveClients.get(userId);
+    if (!set) {
+      set = new Set();
+      liveClients.set(userId, set);
+    }
+    set.add(ws);
+
+    // Sync member presence if already joined
+    const existing = communityState.members[userId];
+    if (existing) {
+      existing.lastSeenAt = Date.now();
+      broadcastAll({type: 'community:member_upsert', member: getPublicMember(existing), totalWings: getTotalWings(), onlineCount: liveClients.size});
+    }
+    sendJsonToSocket(ws, buildSnapshotPayload(userId));
+
+    ws.on('message', async (rawBuf: Buffer | string) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(rawBuf));
+      } catch {
+        return;
+      }
+      const type = String(msg.type || '');
+      const liveStore = readStore();
+      const mem = liveStore.memories[userId];
+
+      if (type === 'community:join') {
+        const buddyName = sanitizeBuddyNameServer(mem?.buddyName);
+        const buddyColor = typeof mem?.buddyColor === 'string' && ALLOWED_COLORS.has(mem.buddyColor) ? mem.buddyColor : '#0CA4FD';
+        const customAccessory = getEquippedCustomAccessory(mem);
+        const prev = communityState.members[userId];
+        const wingIndex = prev ? prev.wingIndex : allocateWingIndex();
+        const center = getWingCenterServer(wingIndex);
+        const jitterX = (Math.random() - 0.5) * 4.2;
+        const jitterZ = 0.8 + (Math.random() - 0.5) * 3.0;
+        const member: PersistedCommunityMember = {
+          userId,
+          username: user.username,
+          buddyName,
+          buddyColor,
+          voicePresetId: mem?.voiceSettings?.voicePresetId || 'smiley_classic',
+          customAccessory,
+          wingIndex,
+          x: prev ? prev.x : Math.round((center.cx + jitterX) * 100) / 100,
+          z: prev ? prev.z : Math.round((center.cz + jitterZ) * 100) / 100,
+          yaw: prev ? prev.yaw : 0,
+          status: prev ? prev.status : 'waving',
+          expression: 'excited',
+          lastSeenAt: Date.now(),
+        };
+        communityState.members[userId] = member;
+        scheduleCommunitySave();
+        sendJsonToSocket(ws, buildSnapshotPayload(userId));
+        broadcastAll({
+          type: 'community:member_upsert',
+          member: getPublicMember(member),
+          totalWings: getTotalWings(),
+          onlineCount: liveClients.size,
+        });
+        if (!prev) {
+          appendCommunityMessage({
+            id: crypto.randomUUID(),
+            wingIndex,
+            fromUserId: 'system',
+            fromBuddyName: buddyName,
+            fromUsername: user.username,
+            fromColor: buddyColor,
+            text: `${buddyName} (${user.username}) just moved into the house!`,
+            timestamp: Date.now(),
+            kind: 'system',
+          });
+        }
+        return;
+      }
+
+      if (type === 'community:sync_profile') {
+        const member = communityState.members[userId];
+        if (!member) return;
+        member.buddyName = sanitizeBuddyNameServer(mem?.buddyName);
+        member.buddyColor = typeof mem?.buddyColor === 'string' && ALLOWED_COLORS.has(mem.buddyColor) ? mem.buddyColor : '#0CA4FD';
+        member.voicePresetId = mem?.voiceSettings?.voicePresetId || 'smiley_classic';
+        member.customAccessory = getEquippedCustomAccessory(mem);
+        member.lastSeenAt = Date.now();
+        scheduleCommunitySave();
+        broadcastAll({type: 'community:member_upsert', member: getPublicMember(member), totalWings: getTotalWings(), onlineCount: liveClients.size});
+        return;
+      }
+
+      if (type === 'community:move') {
+        const member = communityState.members[userId];
+        if (!member) return;
+        const x = Number(msg.x);
+        const z = Number(msg.z);
+        const yaw = Number(msg.yaw);
+        if (!Number.isFinite(x) || !Number.isFinite(z)) return;
+        member.x = Math.round(Math.max(-240, Math.min(240, x)) * 100) / 100;
+        member.z = Math.round(Math.max(-240, Math.min(240, z)) * 100) / 100;
+        member.yaw = Number.isFinite(yaw) ? Math.round(yaw * 100) / 100 : member.yaw;
+        if (typeof msg.wingIndex === 'number' && Number.isFinite(msg.wingIndex)) {
+          member.wingIndex = Math.max(0, Math.min(500, Math.floor(msg.wingIndex)));
+        }
+        member.lastSeenAt = Date.now();
+        scheduleCommunitySave();
+        broadcastAll({type: 'community:member_upsert', member: getPublicMember(member), totalWings: getTotalWings(), onlineCount: liveClients.size});
+        return;
+      }
+
+      if (type === 'community:status') {
+        const member = communityState.members[userId];
+        if (!member) return;
+        const s = String(msg.status || 'chatting');
+        if (s === 'chatting' || s === 'sleepy' || s === 'waving' || s === 'grooving' || s === 'rootbeer') {
+          member.status = s;
+          member.expression = s === 'sleepy' ? 'idle' : s === 'waving' || s === 'rootbeer' ? 'excited' : 'happy';
+          if (s === 'sleepy') {
+            const c = getWingCenterServer(member.wingIndex);
+            member.x = Math.round((c.cx - 4.15) * 100) / 100;
+            member.z = Math.round((c.cz + 3.85) * 100) / 100;
+          } else if (s === 'rootbeer') {
+            const c = getWingCenterServer(member.wingIndex);
+            const seatIdx = Number(msg.seat) === 1 ? 1 : 0;
+            member.x = Math.round((c.cx + (seatIdx === 0 ? 3.05 : 4.25)) * 100) / 100;
+            member.z = Math.round((c.cz + 2.55) * 100) / 100;
+            member.yaw = 0;
+            if (typeof msg.bubble === 'string' && msg.bubble.trim()) {
+              const safeBubble = censorProfanity(cleanStr(msg.bubble, 80)).text;
+              if (safeBubble) member.lastBubble = {text: safeBubble, at: Date.now()};
+            }
+          }
+          member.lastSeenAt = Date.now();
+          scheduleCommunitySave();
+          broadcastAll({type: 'community:member_upsert', member: getPublicMember(member), totalWings: getTotalWings(), onlineCount: liveClients.size});
+        }
+        return;
+      }
+
+      if (type === 'community:switch_wing') {
+        const member = communityState.members[userId];
+        if (!member) return;
+        const nextWing = Math.max(0, Math.min(500, Math.floor(Number(msg.wingIndex) || 0)));
+        const c = getWingCenterServer(nextWing);
+        member.wingIndex = nextWing;
+        member.x = Math.round((c.cx + (Math.random() - 0.5) * 3.2) * 100) / 100;
+        member.z = Math.round((c.cz + 1.0 + (Math.random() - 0.5) * 2.4) * 100) / 100;
+        member.lastSeenAt = Date.now();
+        scheduleCommunitySave();
+        broadcastAll({type: 'community:member_upsert', member: getPublicMember(member), totalWings: getTotalWings(), onlineCount: liveClients.size});
+        return;
+      }
+
+      if (type === 'community:chat') {
+        const member = communityState.members[userId];
+        if (!member) return;
+        const text = cleanStr(msg.text, 160);
+        if (!text) return;
+        if (hasProfanity(text)) {
+          sendToUser(userId, {
+            type: 'community:blocked',
+            message: 'Please keep chat friendly — no swearing!',
+          });
+          return;
+        }
+        member.status = 'chatting';
+        member.expression = 'happy';
+        member.lastSeenAt = Date.now();
+        appendCommunityMessage({
+          id: crypto.randomUUID(),
+          wingIndex: member.wingIndex,
+          fromUserId: userId,
+          fromBuddyName: member.buddyName,
+          fromUsername: member.username,
+          fromColor: member.buddyColor,
+          text,
+          timestamp: Date.now(),
+          kind: 'chat',
+        });
+        broadcastAll({type: 'community:member_upsert', member: getPublicMember(member), totalWings: getTotalWings(), onlineCount: liveClients.size});
+        return;
+      }
+
+      if (type === 'community:smiley_talk') {
+        const member = communityState.members[userId];
+        const targetUserId = String(msg.targetUserId || '');
+        const target = communityState.members[targetUserId];
+        if (!member || !target || target.userId === member.userId) return;
+        const lastAt = talkCooldown.get(userId) || 0;
+        if (Date.now() - lastAt < 3500) return;
+        talkCooldown.set(userId, Date.now());
+
+        const [rawA, rawB] = await generateSmileyBanter(member, target);
+        const lineA = censorProfanity(rawA).text;
+        const lineB = censorProfanity(rawB).text;
+        appendCommunityMessage({
+          id: crypto.randomUUID(),
+          wingIndex: target.wingIndex,
+          fromUserId: member.userId,
+          fromBuddyName: member.buddyName,
+          fromUsername: member.username,
+          fromColor: member.buddyColor,
+          toUserId: target.userId,
+          toBuddyName: target.buddyName,
+          text: lineA,
+          timestamp: Date.now(),
+          kind: 'smiley_talk',
+        });
+        setTimeout(() => {
+          appendCommunityMessage({
+            id: crypto.randomUUID(),
+            wingIndex: target.wingIndex,
+            fromUserId: target.userId,
+            fromBuddyName: target.buddyName,
+            fromUsername: target.username,
+            fromColor: target.buddyColor,
+            toUserId: member.userId,
+            toBuddyName: member.buddyName,
+            text: lineB,
+            timestamp: Date.now(),
+            kind: 'smiley_talk',
+          });
+        }, 1250);
+        return;
+      }
+
+      if (type === 'friend:request') {
+        const targetUserId = String(msg.targetUserId || '');
+        if (!targetUserId || targetUserId === userId) return;
+        if (isFriends(userId, targetUserId)) return;
+        const dup = communityState.friendRequests.some(
+          (r) => r.fromUserId === userId && r.toUserId === targetUserId,
+        );
+        if (dup) return;
+        const member = communityState.members[userId];
+        const reqObj: PersistedFriendRequest = {
+          id: crypto.randomUUID(),
+          fromUserId: userId,
+          fromUsername: user.username,
+          fromBuddyName: member?.buddyName || sanitizeBuddyNameServer(mem?.buddyName),
+          toUserId: targetUserId,
+          createdAt: Date.now(),
+        };
+        communityState.friendRequests.push(reqObj);
+        scheduleCommunitySave();
+        sendToUser(targetUserId, {
+          type: 'friend:update',
+          friends: getFriendsForUser(targetUserId),
+          friendRequests: communityState.friendRequests.filter((r) => r.toUserId === targetUserId),
+        });
+        return;
+      }
+
+      if (type === 'friend:accept') {
+        const requestId = String(msg.requestId || '');
+        const idx = communityState.friendRequests.findIndex((r) => r.id === requestId && r.toUserId === userId);
+        if (idx === -1) return;
+        const fr = communityState.friendRequests[idx];
+        communityState.friendRequests.splice(idx, 1);
+        if (!isFriends(fr.fromUserId, fr.toUserId)) {
+          communityState.friendships.push([fr.fromUserId, fr.toUserId]);
+        }
+        scheduleCommunitySave();
+        sendToUser(userId, {
+          type: 'friend:update',
+          friends: getFriendsForUser(userId),
+          friendRequests: communityState.friendRequests.filter((r) => r.toUserId === userId),
+        });
+        sendToUser(fr.fromUserId, {
+          type: 'friend:update',
+          friends: getFriendsForUser(fr.fromUserId),
+          friendRequests: communityState.friendRequests.filter((r) => r.toUserId === fr.fromUserId),
+        });
+        return;
+      }
+
+      if (type === 'friend:decline') {
+        const requestId = String(msg.requestId || '');
+        const idx = communityState.friendRequests.findIndex((r) => r.id === requestId && r.toUserId === userId);
+        if (idx === -1) return;
+        communityState.friendRequests.splice(idx, 1);
+        scheduleCommunitySave();
+        sendToUser(userId, {
+          type: 'friend:update',
+          friends: getFriendsForUser(userId),
+          friendRequests: communityState.friendRequests.filter((r) => r.toUserId === userId),
+        });
+        return;
+      }
+
+      if (type === 'coop:invite') {
+        const targetUserId = String(msg.targetUserId || '');
+        if (!targetUserId || targetUserId === userId) return;
+        const roomId = `coop-${crypto.randomUUID().slice(0, 8)}`;
+        const member = communityState.members[userId];
+        sendToUser(targetUserId, {
+          type: 'coop:invite_received',
+          invite: {
+            id: crypto.randomUUID(),
+            roomId,
+            fromUserId: userId,
+            fromUsername: user.username,
+            fromBuddyName: member?.buddyName || sanitizeBuddyNameServer(mem?.buddyName),
+            fromBuddyColor: member?.buddyColor || mem?.buddyColor || '#0CA4FD',
+            fromAvatar: mem?.playerAvatar === 'girl' ? 'girl' : 'boy',
+            fromAccessory: getEquippedCustomAccessory(mem),
+            toUserId: targetUserId,
+            createdAt: Date.now(),
+          },
+        });
+        return;
+      }
+
+      if (type === 'coop:respond') {
+        const roomId = cleanStr(msg.roomId, 48);
+        const fromUserId = String(msg.fromUserId || '');
+        const accepted = Boolean(msg.accepted);
+        if (!roomId || !fromUserId) return;
+        if (!accepted) {
+          sendToUser(fromUserId, {type: 'coop:declined', byUsername: user.username});
+          return;
+        }
+        const roomSet = new Set<string>([fromUserId, userId]);
+        coopRooms.set(roomId, roomSet);
+        userCoopRoom.set(fromUserId, roomId);
+        userCoopRoom.set(userId, roomId);
+        sendToUser(fromUserId, {type: 'coop:started', roomId, partnerUserId: userId, partnerName: user.username});
+        sendToUser(userId, {type: 'coop:started', roomId, partnerUserId: fromUserId, partnerName: communityState.members[fromUserId]?.username || 'Friend'});
+        return;
+      }
+
+      if (type === 'coop:pose') {
+        const roomId = userCoopRoom.get(userId);
+        if (!roomId) return;
+        const roomSet = coopRooms.get(roomId);
+        if (!roomSet) return;
+        const member = communityState.members[userId];
+        const pose = {
+          userId,
+          username: user.username,
+          buddyName: member?.buddyName || sanitizeBuddyNameServer(mem?.buddyName),
+          buddyColor: member?.buddyColor || mem?.buddyColor || '#0CA4FD',
+          playerAvatar: mem?.playerAvatar === 'girl' ? 'girl' : 'boy',
+          customAccessory: getEquippedCustomAccessory(mem),
+          x: Number(msg.x) || 0,
+          y: Number(msg.y) || 0,
+          z: Number(msg.z) || 0,
+          yaw: Number(msg.yaw) || 0,
+          bx: Number(msg.bx) || 0,
+          by: Number(msg.by) || 0,
+          bz: Number(msg.bz) || 0,
+          byaw: Number(msg.byaw) || 0,
+          pingText:
+            typeof msg.pingText === 'string' && !hasProfanity(msg.pingText)
+              ? cleanStr(msg.pingText, 64)
+              : undefined,
+          pingAt: typeof msg.pingAt === 'number' ? msg.pingAt : undefined,
+        };
+        for (const uid of roomSet) {
+          if (uid !== userId) sendToUser(uid, {type: 'coop:pose', roomId, pose});
+        }
+        return;
+      }
+
+      if (type === 'coop:say') {
+        const roomId = userCoopRoom.get(userId);
+        if (!roomId) return;
+        const roomSet = coopRooms.get(roomId);
+        if (!roomSet) return;
+        const text = cleanStr(msg.text, 220);
+        if (!text) return;
+        if (hasProfanity(text)) {
+          sendToUser(userId, {
+            type: 'coop:blocked',
+            message: 'Message blocked — please keep co-op friendly!',
+          });
+          return;
+        }
+        const member = communityState.members[userId];
+        const source = msg.source === 'voice' ? 'voice' : 'chat';
+        const payload = {
+          type: 'coop:heard',
+          id: crypto.randomUUID(),
+          roomId,
+          fromUserId: userId,
+          fromUsername: user.username,
+          fromBuddyName: member?.buddyName || sanitizeBuddyNameServer(mem?.buddyName),
+          source,
+          text,
+          at: Date.now(),
+        };
+        for (const uid of roomSet) {
+          if (uid !== userId) sendToUser(uid, payload);
+        }
+        return;
+      }
+
+      if (type === 'coop:leave') {
+        const roomId = userCoopRoom.get(userId);
+        if (!roomId) return;
+        userCoopRoom.delete(userId);
+        const roomSet = coopRooms.get(roomId);
+        if (roomSet) {
+          roomSet.delete(userId);
+          for (const uid of roomSet) {
+            userCoopRoom.delete(uid);
+            sendToUser(uid, {type: 'coop:ended', roomId});
+          }
+          coopRooms.delete(roomId);
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      const s = liveClients.get(userId);
+      if (s) {
+        s.delete(ws);
+        if (s.size === 0) {
+          liveClients.delete(userId);
+          const m = communityState.members[userId];
+          if (m) {
+            m.lastSeenAt = Date.now();
+            broadcastAll({type: 'community:member_upsert', member: getPublicMember(m), totalWings: getTotalWings(), onlineCount: liveClients.size});
+          }
+        }
+      }
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Smiley server + WebSocket listening on http://localhost:${PORT}`);
   });
 }
 

@@ -1,6 +1,7 @@
-import {Check, LogOut, Minus, Volume2, X} from 'lucide-react';
+import {Check, LogOut, Minus, X} from 'lucide-react';
 import type {DeviceCapabilities, UserProfile, VoiceSettings} from '../types';
 import {PWAInstallButton} from './PWAInstallButton';
+import {VoiceStudioCard} from './VoiceStudioCard';
 
 interface DeviceGuidePanelProps {
   user: UserProfile;
@@ -98,66 +99,11 @@ export function DeviceGuidePanel({
 
       {/* Voice customization */}
       <section className="space-y-4">
-        <div className="flex items-center justify-between gap-3">
-          <h3 className="text-sm font-bold text-[#0D2532]">Smiley&apos;s voice</h3>
-          <button
-            type="button"
-            onClick={onTestVoice}
-            className="min-h-[42px] px-4 rounded-xl bg-white border-2 border-[#CFE0EA] text-xs font-bold text-[#0D2532] inline-flex items-center gap-1.5 hover:border-[#0092AD] cursor-pointer"
-          >
-            <Volume2 className="w-4 h-4 text-[#0092AD]" />
-            <span>Test voice</span>
-          </button>
-        </div>
-
-        <div className="grid grid-cols-2 gap-2 p-1.5 rounded-xl bg-[#E7F0F5]">
-          {(
-            [
-              {id: 'boy', label: 'Boy Voice'},
-              {id: 'girl', label: 'Girl Voice'},
-            ] as const
-          ).map((opt) => (
-            <button
-              key={opt.id}
-              type="button"
-              onClick={() => onUpdateVoice({voiceMode: opt.id})}
-              className={`py-3 px-3 text-sm font-bold rounded-lg transition-colors cursor-pointer min-h-[46px] ${
-                voiceSettings.voiceMode === opt.id
-                  ? 'bg-white text-[#0D2532] shadow-sm'
-                  : 'text-[#4B6B7A] hover:text-[#0D2532]'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-
-        <p className="text-xs text-[#4C6D7D] leading-relaxed">
-          {voiceSettings.voiceMode === 'girl'
-            ? 'Locked to the goofy Girl voice for every single message until you switch.'
-            : 'Locked to the original goofy Boy voice for every single message until you switch.'}
-        </p>
-
-        <div className="flex flex-wrap items-center gap-5 text-sm font-medium text-[#0D2532]">
-          <label className="inline-flex items-center gap-2.5 cursor-pointer min-h-[44px]">
-            <input
-              type="checkbox"
-              checked={voiceSettings.autoSpeak}
-              onChange={(e) => onUpdateVoice({autoSpeak: e.target.checked})}
-              className="w-5 h-5 accent-[#0092AD]"
-            />
-            <span>Auto-play voice</span>
-          </label>
-          <label className="inline-flex items-center gap-2.5 cursor-pointer min-h-[44px]">
-            <input
-              type="checkbox"
-              checked={voiceSettings.sfxEnabled}
-              onChange={(e) => onUpdateVoice({sfxEnabled: e.target.checked})}
-              className="w-5 h-5 accent-[#0092AD]"
-            />
-            <span>Fun sound effects</span>
-          </label>
-        </div>
+        <VoiceStudioCard
+          voiceSettings={voiceSettings}
+          onUpdateVoice={onUpdateVoice}
+          onTestVoice={onTestVoice}
+        />
       </section>
 
       {/* Honest live capability checklist */}

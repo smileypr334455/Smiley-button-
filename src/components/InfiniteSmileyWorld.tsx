@@ -2,7 +2,7 @@ import {forwardRef, useEffect, useImperativeHandle, useRef, useState} from 'reac
 import * as THREE from 'three';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {RoomEnvironment} from 'three/addons/environments/RoomEnvironment.js';
-import type {Expression, SfxType} from '../types';
+import type {BodyMotion, CustomAccessory, Expression, SfxType} from '../types';
 import {getThemeById} from '../lib/catalog';
 import {buildSmileyCharacter, type HandGesture, type SmileyRig} from '../lib/smiley3d';
 import {
@@ -23,6 +23,7 @@ import {
 export interface InfiniteWorldHandle {
   triggerProp: (propId: PropId, opts?: {silent?: boolean}) => void;
   startClipboardSequence: (items: string[]) => void;
+  triggerMotion: (motion: BodyMotion, durationSec?: number) => void;
   clearProp: () => void;
   pulsePoke: () => void;
   /** Copy the live 3D Smiley frame cleanly onto any 2D canvas (for real 3D Float & PiP!). */
@@ -33,6 +34,7 @@ interface InfiniteSmileyWorldProps {
   buddyName: string;
   buddyColor: string;
   equippedHat: string;
+  customAccessory?: CustomAccessory | null;
   themeId: string;
   expression: Expression;
   isSpeaking: boolean;
@@ -367,6 +369,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       buddyName,
       buddyColor,
       equippedHat,
+      customAccessory = null,
       themeId,
       expression,
       isSpeaking,
@@ -392,6 +395,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       buddyName,
       buddyColor,
       equippedHat,
+      customAccessory,
       themeId,
       expression,
       isSpeaking,
@@ -404,6 +408,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       buddyName,
       buddyColor,
       equippedHat,
+      customAccessory,
       themeId,
       expression,
       isSpeaking,
@@ -447,6 +452,10 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
     }, [equippedHat]);
 
     useEffect(() => {
+      rigRef.current?.setCustomAccessory(customAccessory);
+    }, [customAccessory]);
+
+    useEffect(() => {
       const theme = getThemeById(themeId);
       if (skyUniformsRef.current) {
         skyUniformsRef.current.topColor.value.setHex(theme.skyTop);
@@ -474,6 +483,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       () => ({
         triggerProp: (id, opts) => controlsApiRef.current?.triggerProp(id, opts),
         startClipboardSequence: (items) => controlsApiRef.current?.startClipboardSequence(items),
+        triggerMotion: (motion, durationSec) => controlsApiRef.current?.triggerMotion(motion, durationSec),
         clearProp: () => controlsApiRef.current?.clearProp(),
         pulsePoke: () => controlsApiRef.current?.pulsePoke(),
         drawPreviewFrame: (ctx, w, h) => controlsApiRef.current?.drawPreviewFrame(ctx, w, h) ?? false,
@@ -695,6 +705,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
 
       // Build Hero Smiley (smooth cartoon-outlined sphere, undistorted 2D face, floating hands!)
       const rig = buildSmileyCharacter(propsRef.current.buddyColor, propsRef.current.equippedHat);
+      rig.setCustomAccessory(propsRef.current.customAccessory ?? null);
       rigRef.current = rig;
       scene.add(rig.root);
       rig.root.add(aura);
@@ -753,6 +764,24 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       let clipFlipAngle = 0;
       let lastScribbleAt = 0;
       let lastAutoPropAt = 24;
+
+      // Freeform AI-directed & autonomous body/hand motion state
+      let activeMotion: BodyMotion = '';
+      let motionStartAt = 0;
+      let motionDuration = 2.4;
+      let nextAutoMotionAt = 7.5;
+      let smoothOffX = 0;
+      let smoothOffY = 0;
+      let smoothOffZ = 0;
+      let smoothSquash = 1;
+
+      const triggerMotion = (motion: BodyMotion, durationSec = 2.6) => {
+        if (!motion) return;
+        activeMotion = motion;
+        motionStartAt = performance.now() / 1000;
+        motionDuration = Math.max(1.2, Math.min(5.0, durationSec));
+        nextAutoMotionAt = motionStartAt + motionDuration + 7 + Math.random() * 5;
+      };
 
       const setTempReaction = (expr: Expression, durSec: number) => {
         overrideExpr = expr;
@@ -932,6 +961,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
       controlsApiRef.current = {
         triggerProp,
         startClipboardSequence,
+        triggerMotion,
         clearProp,
         pulsePoke,
         drawPreviewFrame,
@@ -1171,10 +1201,38 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
         rig.root.position.copy(pos);
         rig.bodyPivot.rotation.set(rotX, rotY, rotZ);
 
-        // Determine active expression & hand gesture
+        // Determine active expression, hand gesture, and freeform body motion
         const dizzy = nowSec < dizzyUntil;
         const activeExpr: Expression =
           nowSec < overrideExprUntil && overrideExpr ? overrideExpr : propsRef.current.expression;
+
+        // Spontaneous organic body/hand moves when idle (never a rigid repeating dance!)
+        if (!activeMotion && !isDragging && !dizzy && !activePropId && nowSec >= nextAutoMotionAt) {
+          const idlePool: BodyMotion[] = [
+            'curious_tilt',
+            'stretch_reach',
+            'lean_peek',
+            'think_chin',
+            'shrug',
+            'proud_pose',
+            'wave_big',
+            'silly_wiggle',
+            'spin_flip',
+            'peekaboo',
+            'bounce_groove',
+          ];
+          const pick = idlePool[Math.floor(Math.random() * idlePool.length)];
+          triggerMotion(pick, 2.2 + Math.random() * 1.1);
+        }
+
+        let motionProgress = 0;
+        if (activeMotion) {
+          motionProgress = (nowSec - motionStartAt) / motionDuration;
+          if (motionProgress >= 1 || isDragging || dizzy) {
+            activeMotion = '';
+            motionProgress = 0;
+          }
+        }
 
         let gesture: HandGesture = 'idle';
         if (isDragging || dizzy) gesture = 'flail';
@@ -1184,7 +1242,7 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
         else if (activeExpr === 'sigh') gesture = 'shrug';
         else if (propsRef.current.isListening) gesture = 'wave';
 
-        // 2. Update undistorted projected 2D face & Rec Room-style floating hands!
+        // 2. Update undistorted projected 2D face & Rec Room-style floating hands + full body pose!
         rig.updateFace({
           expression: activeExpr,
           elapsed,
@@ -1195,15 +1253,35 @@ export const InfiniteSmileyWorld = forwardRef<InfiniteWorldHandle, InfiniteSmile
           dizzy,
         });
 
-        rig.updateHands({
+        const pose = rig.updateHands({
           dt,
           elapsed,
           gesture,
+          motion: isDragging || dizzy || activePropId ? '' : activeMotion,
+          motionProgress,
           speaking: propsRef.current.isSpeaking,
+          audioLevel: propsRef.current.audioLevel,
+          lookX,
+          lookY,
           bodyVelX: vel.x,
           bodyVelY: vel.y,
           bodyVelZ: vel.z,
         });
+
+        // Smoothly layer freeform body offset, tilt, spin, and squash-and-stretch!
+        smoothOffX = THREE.MathUtils.damp(smoothOffX, isDragging ? 0 : pose.bodyOffsetX, 10, dt);
+        smoothOffY = THREE.MathUtils.damp(smoothOffY, isDragging ? 0 : pose.bodyOffsetY, 10, dt);
+        smoothOffZ = THREE.MathUtils.damp(smoothOffZ, isDragging ? 0 : pose.bodyOffsetZ, 10, dt);
+        smoothSquash = THREE.MathUtils.damp(smoothSquash, isDragging ? 1 : pose.squashY, 12, dt);
+
+        rig.root.position.set(pos.x + smoothOffX, pos.y + smoothOffY, pos.z + smoothOffZ);
+        rig.bodyPivot.rotation.set(
+          rotX + pose.bodyRotX,
+          rotY + pose.bodyRotY,
+          rotZ + pose.bodyRotZ,
+        );
+        const invXZ = 1 / Math.sqrt(Math.max(0.7, smoothSquash));
+        rig.bodyPivot.scale.set(invXZ, smoothSquash, invXZ);
 
         // 3. Autonomous playful prop pick-up when idle!
         if (!activePropId && !isDragging && !propsRef.current.isSpeaking && elapsed > lastAutoPropAt) {

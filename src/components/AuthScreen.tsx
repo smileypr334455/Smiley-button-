@@ -6,6 +6,10 @@ import {SmileyBackdrop} from './SmileyBackdrop';
 
 interface AuthScreenProps {
   onAuthenticated: (token: string, user: UserProfile, memory: CompanionState) => void;
+  initialUsername?: string;
+  upgradeToken?: string | null;
+  upgradeReason?: string | null;
+  onCancelUpgrade?: () => void;
 }
 
 const CURRENT_YEAR = new Date().getFullYear();
@@ -37,9 +41,18 @@ function getAgeTonePreview(birthYear: number): {label: string; desc: string} {
   };
 }
 
-export function AuthScreen({onAuthenticated}: AuthScreenProps) {
-  const [mode, setMode] = useState<'signup' | 'signin'>('signup');
-  const [username, setUsername] = useState('');
+export function AuthScreen({
+  onAuthenticated,
+  initialUsername = '',
+  upgradeToken = null,
+  upgradeReason = null,
+  onCancelUpgrade,
+}: AuthScreenProps) {
+  const isUpgrade = Boolean(upgradeToken);
+  const [mode, setMode] = useState<'signup' | 'signin'>(
+    !isUpgrade && initialUsername ? 'signin' : 'signup',
+  );
+  const [username, setUsername] = useState(initialUsername);
   const [password, setPassword] = useState('');
   const [birthYear, setBirthYear] = useState<number>(CURRENT_YEAR - 8);
   const [showPassword, setShowPassword] = useState(false);
@@ -55,19 +68,29 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
     setBusy(true);
 
     try {
-      const endpoint = mode === 'signup' ? '/api/auth/signup' : '/api/auth/signin';
+      const endpoint =
+        mode === 'signin'
+          ? '/api/auth/signin'
+          : isUpgrade
+            ? '/api/auth/upgrade'
+            : '/api/auth/signup';
       const payload =
-        mode === 'signup'
-          ? {username: username.trim(), password, birthYear}
-          : {username: username.trim(), password};
+        mode === 'signin'
+          ? {username: username.trim(), password}
+          : {username: username.trim(), password, birthYear};
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'SmileyBuddy',
+      };
+      if (isUpgrade && mode === 'signup' && upgradeToken) {
+        headers.Authorization = `Bearer ${upgradeToken}`;
+      }
 
       const res = await fetch(endpoint, {
         method: 'POST',
         credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'SmileyBuddy',
-        },
+        headers,
         body: JSON.stringify(payload),
       });
 
@@ -90,6 +113,36 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
     }
   };
 
+  const handleGuestSignIn = async () => {
+    unlockAudioForIOS();
+    setError(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/auth/guest', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'SmileyBuddy',
+        },
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        token?: string;
+        user?: UserProfile;
+        memory?: CompanionState;
+      };
+      if (!res.ok || !data.token || !data.user || !data.memory) {
+        throw new Error(data.error || 'Could not start guest mode. Try again!');
+      }
+      onAuthenticated(data.token, data.user, data.memory);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not start guest mode.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="relative min-h-dvh flex items-center justify-center px-4 py-8 overflow-x-clip">
       <SmileyBackdrop />
@@ -104,12 +157,14 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
             />
           </div>
           <h1 className="font-display text-3xl font-extrabold text-[#0D2532]">
-            Smiley Buddy
+            {isUpgrade ? 'Keep Your Smiley!' : 'Smiley Buddy'}
           </h1>
           <p className="mt-1.5 text-sm sm:text-base text-[#4B6B7A]">
-            {mode === 'signup'
-              ? 'Make your account so I remember our games and talk just right for your age!'
-              : 'Welcome back! Sign in to hang out with me.'}
+            {isUpgrade
+              ? upgradeReason || 'Make a free account to keep your Smiley, coins, and custom accessories!'
+              : mode === 'signup'
+                ? 'Make your account so I remember our games and talk just right for your age!'
+                : 'Welcome back! Sign in to hang out with me.'}
           </p>
         </div>
 
@@ -127,7 +182,7 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
                 : 'text-[#4F7080] hover:text-[#0D2532]'
             }`}
           >
-            New Kid / Sign Up
+            {isUpgrade ? 'Save Account' : 'New Kid / Sign Up'}
           </button>
           <button
             type="button"
@@ -228,7 +283,13 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
             {mode === 'signup' ? (
               <>
                 <UserPlus className="w-5 h-5" />
-                <span>{busy ? 'Creating account...' : 'Start Playing with Smiley!'}</span>
+                <span>
+                  {busy
+                    ? 'Saving account...'
+                    : isUpgrade
+                      ? 'Save My Smiley & Keep Playing!'
+                      : 'Start Playing with Smiley!'}
+                </span>
               </>
             ) : (
               <>
@@ -237,8 +298,32 @@ export function AuthScreen({onAuthenticated}: AuthScreenProps) {
               </>
             )}
           </button>
+
+          {!isUpgrade && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleGuestSignIn}
+              className="w-full min-h-[48px] rounded-2xl bg-[#F2F7FA] hover:bg-[#E4EFF5] border-2 border-[#CFE0EA] text-[#0D2532] font-bold text-sm transition-all cursor-pointer disabled:opacity-55"
+            >
+              Try as Guest (10 min free · No password)
+            </button>
+          )}
+
+          {isUpgrade && onCancelUpgrade && (
+            <button
+              type="button"
+              onClick={onCancelUpgrade}
+              className="w-full min-h-[42px] rounded-xl text-xs font-bold text-[#5C7A89] hover:text-[#0D2532] cursor-pointer"
+            >
+              Keep playing as guest for now
+            </button>
+          )}
+
           <p className="text-center text-xs text-[#5C7A89]">
-            Stays remembered safely on this device until you sign out.
+            {isUpgrade
+              ? 'Upgrading keeps your Smiley name, colors, custom 3D accessories, and coins!'
+              : 'Guest mode lets you try everything for 10 minutes before making an account.'}
           </p>
         </form>
       </div>
